@@ -973,6 +973,7 @@ h1{font-family:Space Grotesk,sans-serif;font-size:25px;font-weight:700;letter-sp
   <div><div class="eyebrow" id="eyebrow">Dashboard</div><h1 id="h1">Quarter</h1></div>
   <div class="mast-r">
     <span class="sync-badge" id="syncBadge" data-state="offline"><span class="sync-dot"></span><span id="syncLabel">offline</span></span>
+    <span class="sync-badge" id="fsBadge" data-state="offline"><span class="sync-dot"></span><span id="fsBadgeLabel">firestore: offline</span></span>
     <span id="mastr"><span id="mastr-label"></span></span>
   </div>
 </div>
@@ -1578,6 +1579,7 @@ function toggleMissed(id){
   if(missedTasks[id])delete missedTasks[id]; else {missedTasks[id]=true; delete cancelledTasks[id];}
   var wasOpen=(OPEN===id); draw(); if(wasOpen)openPanel(id);
   if(typeof FB!=="undefined")FB.scheduleWrite();
+  if(typeof window.fsWriteTaskFields==="function")window.fsWriteTaskFields(id,window.fsPatchForMissed(t,!!missedTasks[id]));
 }
 // toggleCancelled (v22, backlog 15.33): stage / undo the temporary 'TEMP - cancelled - task' tag for one open real task.
 // Floor cards use it too (v22). Marking cancelled clears a staged missed mark and a staged Floors-tab cancel (one SOURCE at a time).
@@ -1587,6 +1589,7 @@ function toggleCancelled(id){
   if(cancelledTasks[id])delete cancelledTasks[id]; else {cancelledTasks[id]=true; delete missedTasks[id]; delete floorCancels[id];}
   var wasOpen=(OPEN===id); draw(); if(wasOpen)openPanel(id);
   if(typeof FB!=="undefined")FB.scheduleWrite();
+  if(typeof window.fsWriteTaskFields==="function")window.fsWriteTaskFields(id,window.fsPatchForCancel(t,!!cancelledTasks[id]));
 }
 // addStagedSourceRecords: merge staged SOURCE marks (marks = missedTasks or cancelledTasks) into a change-record array
 // (save JSON and Firebase payload). A task that already has a record (moved this session, or carried forward) keeps its
@@ -2118,6 +2121,7 @@ function wire(){
       draw();
       if(OPEN===id)openPanel(id);
       if(typeof FB!=="undefined")FB.scheduleWrite();
+      if(typeof window.fsWriteTaskFields==="function")window.fsWriteTaskFields(id,window.fsPatchForComplete(t,t.complete));
     });
   });
   document.querySelectorAll('[data-drop]').forEach(function(el){
@@ -2174,6 +2178,7 @@ function wire(){
       // the correct date/day view when the user navigates there explicitly.
       // Auto-jumping the cursor on every drop broke cross-view sync (v4 bug).
       var wasOpen=(OPEN===t.id);draw();if(wasOpen)openPanel(t.id);if(typeof FB!=="undefined")FB.scheduleWrite();
+      if(typeof window.fsWriteTaskFields==="function")window.fsWriteTaskFields(t.id,window.fsPatchForMove(t));
     });
   });
   document.querySelectorAll('[data-go]').forEach(function(el){
@@ -4886,5 +4891,354 @@ function renderTicketReviewPage() {
 })();
 
 // [END SLOT COLOR LAYER]
+</script>
+
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-app.js";
+import {
+  getAuth, signInWithEmailAndPassword, onAuthStateChanged
+} from "https://www.gstatic.com/firebasejs/11.0.2/firebase-auth.js";
+import {
+  getFirestore, collection, onSnapshot, doc, updateDoc, serverTimestamp
+} from "https://www.gstatic.com/firebasejs/11.0.2/firebase-firestore.js";
+
+// ============================================================
+// Live Firestore layer — added 2026-12-11, ported from mcd-dashboard-live.html's
+// Week 50 build (items 1+2, see master-task-tracker-ops/public/mcd-dashboard-live.html):
+// reads Redhelm-Tasks-Collection-01 (redhelm-task-tracker-01) directly via
+// onSnapshot, replacing the old "export SharePoint -> run _build_dashboard.js
+// -> bake into static HTML -> reopen" cycle with a board that stays current
+// without a rebuild. Complete/uncomplete, mark/undo missed, cancel/undo
+// cancel (task and floor), and drag-to-reschedule now write the real fields
+// directly to the task's Firestore document — no staging, no save-file export.
+//
+// Chris's own call (asked directly, 2026-12-11): full direct-write, matching
+// mcd-dashboard-live.html, not just a live read swapped in under the existing
+// staged-change/save-file mechanism.
+//
+// This is additive, not a rewrite: the FB/RTDB module above (mcdonald-dashboard-01
+// Realtime Database, sessions/redhelm/{week}) is untouched and keeps working
+// exactly as it did — it still carries Notes, phantom-move staging, and the
+// carryFwd/save-file change-record export. That export mechanism now has
+// nothing real left to produce in the common case, since every interaction it
+// used to only stage (complete, missed, cancelled, move) also writes straight
+// to Firestore now and is echoed back here immediately, leaving origSRC/origPCT
+// matching t.f on the next render. Left in place, not deleted — retiring the
+// Save button/export itself is a separate decision, not made here.
+//
+// TICKET_DATA (the separate ConnectWise-style ticket export feeding the Ticket
+// Review tab) is a different data source entirely and is untouched by this.
+//
+// Known deferred gap: the field-edit dropdowns and new-row creation forms that
+// mcd-dashboard-live.html later grew (its Week 50 items 3/4 and its 2026-12-10
+// Project/Goal/Task creation flow) are NOT ported here. This app's own
+// Intake/Ticket-review tabs are a different, more complex mechanism and
+// weren't read closely enough this pass to safely extend — a real follow-up,
+// not silently dropped.
+// ============================================================
+
+const FS_CONFIG = {
+  projectId: "redhelm-task-tracker-01",
+  appId: "1:328149347044:web:a537a59f04699358231af1",
+  storageBucket: "redhelm-task-tracker-01.firebasestorage.app",
+  apiKey: "AIzaSyBm4uocr7oDDRRloZIcrjfi_Kl8G7zckCw",
+  authDomain: "redhelm-task-tracker-01.firebaseapp.com",
+  messagingSenderId: "328149347044",
+};
+const FS_COLLECTION = 'Redhelm-Tasks-Collection-01';
+
+const fsApp = initializeApp(FS_CONFIG, 'redhelm-live');
+const fsAuth = getAuth(fsApp);
+const fsDb = getFirestore(fsApp);
+
+// ---- ported from mcd-dashboard-live.html's Firestore module (same row-filter rules as _build_dashboard.js) ----
+const FS_HOURS = [7, 9, 11, 13, 15, 17, 19, 21];
+const FS_TASK_SOURCES = new Set(['task', 'complete - task', 'complete', 'cancelled - task', 'missed - task']);
+const FS_CANCELLED_RETENTION_DAYS = 14;
+const FS_FLOOR_ALLOWED_SOURCES = new Set(['task', 'complete - task', 'complete']);
+const FS_VOCAB_SOURCES = new Set(['GOAL1', 'GOAL2', 'GOAL3', 'GOAL4', 'MONTHLY', 'ANNUAL', 'PROD', 'META',
+  'PLANNER NSY', 'PLANNER 2026 Q3', 'PLANNER 2026 Q4', 'Q3 PLANNER 2026',
+  'complete - GOAL1', 'Q3 26 rox', 'Q3 26 ROX']);
+// Redhelm's own lookup columns (LU_1Pmain/LU_1Plocal) — not MCD's LU_MCDmain/sub/local.
+const FS_FIELD_KEYS = ['ID', 'SOURCE', 'GoalStatus', 'AssignedTo', 'Nickname', 'Domain', 'Title',
+  'SubTaskName', 'Ticket ID', 'Description', 'plan date', 'plan duration', 'exec date',
+  'exec duration', 'percent complete', 'URL', 'LU_1Pmain', 'LU_1Plocal', 'Created', 'Modified'];
+const FS_TS_FIELDS = new Set(['plan date', 'exec date', 'Created', 'Modified']);
+
+function fsNz(v){
+  if (v === null || v === undefined) return '';
+  var s = String(v).trim();
+  if (s.toLowerCase() === 'nan' || s.toLowerCase() === 'none') return '';
+  return s;
+}
+function fsToDateOrNull(v){ return (v && typeof v.toDate === 'function') ? v.toDate() : null; }
+function fsEtParts(date){
+  var fmt = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/New_York', hour12: false,
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit',
+  });
+  var parts = {};
+  fmt.formatToParts(date).forEach(function(p){ parts[p.type] = p.value; });
+  var hour = parseInt(parts.hour, 10);
+  if (hour === 24) hour = 0;
+  return { y: +parts.year, mo: +parts.month, d: +parts.day, h: hour, mi: +parts.minute, s: +parts.second };
+}
+function fsEtDateStr(date){
+  var p = fsEtParts(date);
+  return p.y + '-' + String(p.mo).padStart(2,'0') + '-' + String(p.d).padStart(2,'0');
+}
+function fsSnapHour(etHour){
+  var candidates = FS_HOURS.filter(function(h){ return h <= etHour; });
+  return candidates.length ? Math.max.apply(null, candidates) : null;
+}
+function fsDisplayDate(date){
+  if (!date) return null;
+  var fmt = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/New_York',
+    year: 'numeric', month: 'numeric', day: 'numeric',
+    hour: 'numeric', minute: '2-digit', second: '2-digit', hour12: true,
+  });
+  return fmt.format(date);
+}
+
+function fsQualifies(r){
+  var sub = fsNz(r.SubTaskName).toLowerCase();
+  if (sub === 'goal') return false;
+  var src = fsNz(r.SOURCE);
+  var goalStatus = fsNz(r.GoalStatus);
+  var title = fsNz(r.Title);
+  if (!title) return false;
+  var isFloor = goalStatus === 'FLOOR 2026' || sub === 'floor';
+  if (isFloor) return FS_FLOOR_ALLOWED_SOURCES.has(src);
+  if (!FS_TASK_SOURCES.has(src)) return false;
+  if (src === 'cancelled - task'){
+    var mod = fsToDateOrNull(r.Modified);
+    if (!mod) return false;
+    var ageDays = (Date.now() - mod.getTime()) / 86400000;
+    if (ageDays > FS_CANCELLED_RETENTION_DAYS) return false;
+  }
+  return true;
+}
+
+function fsBuildTask(r){
+  var planDt = fsToDateOrNull(r['plan date']);
+  var dateStr = null, hour = null;
+  if (planDt){
+    var p = fsEtParts(planDt);
+    dateStr = fsEtDateStr(planDt);
+    hour = p.h >= 7 ? fsSnapHour(p.h) : null;
+  }
+  var src = fsNz(r.SOURCE);
+  var complete = src.indexOf('complete') === 0;
+  var durRaw = r['plan duration'];
+  var dur = 30;
+  if (durRaw !== null && durRaw !== undefined && durRaw !== ''){
+    var n = parseFloat(durRaw);
+    if (!isNaN(n)) dur = Math.trunc(n);
+  }
+  var f = {};
+  FS_FIELD_KEYS.forEach(function(k){
+    var v = r[k];
+    if (FS_TS_FIELDS.has(k)){
+      var d = fsToDateOrNull(v);
+      f[k] = d ? fsDisplayDate(d) : null;
+    } else {
+      var sv = fsNz(v);
+      f[k] = sv !== '' ? sv : null;
+    }
+  });
+  var isFloor = fsNz(r.GoalStatus) === 'FLOOR 2026' || fsNz(r.SubTaskName).toLowerCase() === 'floor';
+  var task = {
+    id: String(r.id), nk: fsNz(r.Nickname), t: fsNz(r.Title).slice(0,72),
+    date: dateStr, origin: dateStr, hour: hour, ohour: hour, dur: dur,
+    complete: complete, f: f,
+  };
+  if (isFloor){
+    task.isFloor = true; task.floorBaseId = task.nk;
+    task.domain = fsNz(r.Domain); task.cadence = 'daily';
+  }
+  return task;
+}
+
+function fsBuildVocab(rows, taskRows){
+  var taskTuples = new Set(taskRows.map(function(r){
+    return JSON.stringify([fsNz(r.Domain), fsNz(r.Nickname), fsNz(r.GoalStatus)]);
+  }));
+  var seen = new Set(), vocab = [];
+  rows.forEach(function(r){
+    var src = fsNz(r.SOURCE), title = fsNz(r.Title), nk = fsNz(r.Nickname);
+    if (!FS_VOCAB_SOURCES.has(src)) return;
+    if (!title || !nk) return;
+    var domain = fsNz(r.Domain), goalStatus = fsNz(r.GoalStatus);
+    var tup = JSON.stringify([domain, nk, goalStatus]);
+    if (taskTuples.has(tup) || seen.has(tup)) return;
+    seen.add(tup);
+    vocab.push({ domain: domain, nickname: nk, goalStatus: goalStatus });
+  });
+  return vocab;
+}
+
+var fsFirstLoad = true;
+function fsApplyLiveData(rows){
+  window.fsLastRows = rows;
+  var taskRows = rows.filter(fsQualifies);
+  var newTasks = taskRows.map(fsBuildTask);
+
+  window.D.tasks = newTasks;
+  window.TASKS = newTasks;
+  window.TRACKER_VOCAB = fsBuildVocab(rows, taskRows);
+
+  window.origSRC = {}; window.origPCT = {};
+  newTasks.forEach(function(t){
+    window.origSRC[t.id] = t.f['SOURCE'];
+    window.origPCT[t.id] = t.f['percent complete'];
+  });
+  newTasks.forEach(function(t){
+    t._placed = !(t.f && t.f.AssignedTo && window.W0VALS[t.f.AssignedTo]);
+  });
+
+  if (fsFirstLoad){
+    fsFirstLoad = false;
+    var todayET = fsEtDateStr(new Date());
+    window.TODAY = todayET;
+    window.curWeek = window.monday(todayET);
+    window.curDay = todayET;
+    window.curMonth = parseInt(todayET.split('-')[1], 10);
+    var liveQ = '2026-Q3';
+    for (var qk in window.QUARTERS) { if (todayET >= window.QUARTERS[qk][0] && todayET <= window.QUARTERS[qk][1]) { liveQ = qk; break; } }
+    window.curQ = liveQ;
+    document.title = 'Redhelm Dashboard — live';
+  }
+
+  window.ORIG = JSON.stringify(window.TASKS);
+  window.draw();
+  if (typeof window.drawNav === 'function') window.drawNav();
+
+  fsSetStatus('live', 'firestore: live · ' + newTasks.length + ' tasks');
+}
+
+function fsSetStatus(state, label){
+  var badge = document.getElementById('fsBadge');
+  var lbl = document.getElementById('fsBadgeLabel');
+  if (badge) badge.setAttribute('data-state', state === 'live' ? 'synced' : (state === 'connecting' ? 'syncing' : 'offline'));
+  if (lbl) lbl.textContent = label;
+}
+
+var fsUnsub = null;
+function fsStartListener(){
+  if (fsUnsub) return;
+  fsSetStatus('connecting', 'firestore: loading…');
+  fsUnsub = onSnapshot(collection(fsDb, FS_COLLECTION), function(snap){
+    var rows = snap.docs.map(function(d){ return Object.assign({ id: d.id }, d.data()); });
+    fsApplyLiveData(rows);
+  }, function(err){
+    console.error('Firestore listener error:', err);
+    fsSetStatus('offline', 'firestore error: ' + err.message);
+  });
+}
+
+// ---- Direct writes ----
+// One doc-by-ID updateDoc per interaction. No staging, no diff/batch step —
+// each click/drop writes immediately. The live listener above echoes the
+// write back through onSnapshot, so t.f stays in sync with the server without
+// any local patching here.
+function fsCalcPlanDate(t){
+  if (!t.date) return null;
+  var h = (t.hour == null) ? 9 : t.hour, m = 0;
+  if (t._exH != null && t._exFor === t.hour){ h = t._exH; m = t._exM || 0; }
+  return new Date(window.etToUTCms(t.date, h, m));
+}
+function fsCalcExecDate(t){
+  if (!t.date) return null;
+  var h = (t.hour == null) ? 9 : t.hour, dur = t.dur || 30, m0 = 0;
+  if (t._exH != null && t._exFor === t.hour){ h = t._exH; m0 = t._exM || 0; }
+  var totalMin = h*60 + m0 + dur, eh = Math.floor(totalMin/60), em = totalMin % 60;
+  var rollDay = eh >= 24, ds = rollDay ? window.addD(t.date, 1) : t.date;
+  if (rollDay) eh -= 24;
+  return new Date(window.etToUTCms(ds, eh, em));
+}
+
+window.fsWriteTaskFields = function(id, patch){
+  patch = Object.assign({}, patch, { Modified: serverTimestamp() });
+  fsSetStatus('syncing', 'firestore: saving…');
+  updateDoc(doc(fsDb, FS_COLLECTION, id), patch).then(function(){
+    fsSetStatus('live', 'firestore: live · ' + (window.TASKS ? window.TASKS.length : 0) + ' tasks');
+  }).catch(function(err){
+    console.error('Firestore write failed for', id, err);
+    fsSetStatus('offline', 'firestore write failed: ' + err.message);
+    alert('Could not save that change to Firestore: ' + err.message);
+  });
+};
+window.fsPatchForComplete = function(t, complete){
+  return {
+    'SOURCE': complete ? 'complete - task' : 'task',
+    'percent complete': complete ? '100' : null,
+    'Modified': serverTimestamp(),
+  };
+};
+window.fsPatchForMissed = function(t, on){
+  return { 'SOURCE': on ? 'missed - task' : 'task', 'Modified': serverTimestamp() };
+};
+window.fsPatchForCancel = function(t, on){
+  var cancelSrc = t.isFloor ? 'cancelled - floor' : 'cancelled - task';
+  return { 'SOURCE': on ? cancelSrc : 'task', 'Modified': serverTimestamp() };
+};
+window.fsPatchForMove = function(t){
+  return {
+    'AssignedTo': window.calcAT(t),
+    'plan date': fsCalcPlanDate(t),
+    'exec date': fsCalcExecDate(t),
+    'Modified': serverTimestamp(),
+  };
+};
+
+// ---- Sign-in overlay ----
+function fsAuthErrorMessage(e){
+  switch(e.code){
+    case 'auth/wrong-password':
+    case 'auth/invalid-credential': return 'That password is incorrect — try again.';
+    case 'auth/user-not-found': return 'No account exists for that email.';
+    case 'auth/invalid-email': return 'That is not a valid email address.';
+    case 'auth/too-many-requests': return 'Too many failed attempts — wait a bit before trying again.';
+    default: return e.message;
+  }
+}
+function fsBuildOverlay(){
+  if (document.getElementById('fsAuthOverlay')) return;
+  var o = document.createElement('div');
+  o.id = 'fsAuthOverlay';
+  o.style.cssText = 'position:fixed;inset:0;background:rgba(10,10,10,.92);z-index:9999;display:flex;align-items:center;justify-content:center;font-family:Inter,sans-serif;';
+  o.innerHTML =
+    '<div style="background:#fff;border-radius:8px;padding:28px 32px;max-width:340px;width:90%;">' +
+    '<h2 style="margin:0 0 6px;font-size:18px;">Sign in — Redhelm live dashboard</h2>' +
+    '<p style="margin:0 0 16px;font-size:12px;color:#777;">Firestore sign-in required to load live tasks.</p>' +
+    '<input id="fsEmail" type="email" placeholder="you@example.com" autocomplete="username" style="display:block;width:100%;margin-bottom:8px;padding:8px;box-sizing:border-box;">' +
+    '<input id="fsPass" type="password" placeholder="Password" autocomplete="current-password" style="display:block;width:100%;margin-bottom:12px;padding:8px;box-sizing:border-box;">' +
+    '<button id="fsSignInBtn" style="width:100%;padding:9px;cursor:pointer;">Sign in</button>' +
+    '<div id="fsAuthErr" style="color:#b23;font-size:12px;margin-top:10px;"></div>' +
+    '</div>';
+  document.body.appendChild(o);
+  document.getElementById('fsSignInBtn').onclick = function(){
+    var email = document.getElementById('fsEmail').value;
+    var pass = document.getElementById('fsPass').value;
+    var errEl = document.getElementById('fsAuthErr');
+    if (!email || !pass){ errEl.textContent = 'Enter both email and password.'; return; }
+    signInWithEmailAndPassword(fsAuth, email, pass).catch(function(e){
+      errEl.textContent = fsAuthErrorMessage(e);
+    });
+  };
+}
+
+onAuthStateChanged(fsAuth, function(user){
+  var overlay = document.getElementById('fsAuthOverlay');
+  if (user){
+    if (overlay) overlay.remove();
+    fsStartListener();
+  } else {
+    fsSetStatus('offline', 'firestore: sign in required');
+    fsBuildOverlay();
+  }
+});
 </script>
 </body></html>
