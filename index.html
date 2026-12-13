@@ -4989,6 +4989,71 @@ var FB = (function(){
 //
 // null → empty state (standard build, no ticket export provided).
 
+// ── Live ticket cross-reference (added 2026-12-13) ─────────────────────────
+// tracked/untracked/orphaned/implicitOrphaned used to come straight off the
+// TICKET_DATA blob above, frozen at td.builtAt and never recomputed — every
+// Redhelm-side classification silently went stale the moment the dashboard
+// moved from one-time JSON builds onto the live Firestore listener. td.tickets
+// (the universe of open tickets) still can only come from Chris's next
+// ticket-system export — there's no live feed for that — but the Redhelm
+// side of the cross-reference needs no new input: it's recomputed fresh,
+// every time this tab opens, straight off window.fsLastRows (the live
+// listener's own unfiltered rows, set in fsApplyLiveData — same source
+// getTicketIdOptions() already reads, except intentionally NOT narrowed to
+// TASKS/fsQualifies here, since a Goal row — SubTaskName 'goal' — is exactly
+// where many ticket references live and fsQualifies drops those from TASKS).
+function fsNzLocal(v){
+  if (v === null || v === undefined) return '';
+  var s = String(v).trim();
+  return (s.toLowerCase() === 'nan' || s.toLowerCase() === 'none') ? '' : s;
+}
+// Loosely matches a ConnectWise-style ticket id (6-7 digits, optional letter
+// suffix) embedded inside a GoalStatus string — e.g. '...- 0812230' or
+// '0796103-C'. A heuristic, same as the one-time build script's own implicit
+// match was — only ever used as a secondary signal, never to auto-fill.
+var TICKET_CANDIDATE_RE = /\b\d{6,7}(?:-[A-Za-z])?\b/g;
+function liveTicketCrossRef(knownTickets) {
+  var rows = window.fsLastRows || [];
+  var knownIds = {};
+  (knownTickets || []).forEach(function(tk) { knownIds[String(tk.id).trim().toUpperCase()] = true; });
+
+  var orphaned = [], implicitOrphaned = [], matchedByTicket = {};
+  rows.forEach(function(r) {
+    var ticketField = fsNzLocal(r['Ticket ID']);
+    var goalStatus = fsNzLocal(r.GoalStatus);
+    var rowEntry = { id: String(r.id), nickname: fsNzLocal(r.Nickname), goalStatus: goalStatus, title: fsNzLocal(r.Title) };
+    if (ticketField) {
+      var norm = ticketField.toUpperCase();
+      if (knownIds[norm]) {
+        (matchedByTicket[norm] = matchedByTicket[norm] || []).push(rowEntry);
+      } else {
+        orphaned.push({ id: rowEntry.id, title: rowEntry.title, nickname: rowEntry.nickname, goalStatus: goalStatus, ticketId: ticketField });
+      }
+    } else if (goalStatus) {
+      var m = goalStatus.match(TICKET_CANDIDATE_RE);
+      if (m) {
+        m.forEach(function(cand) {
+          if (!knownIds[cand.toUpperCase()]) {
+            implicitOrphaned.push({ candidate: cand, goalStatus: goalStatus, id: rowEntry.id, nickname: rowEntry.nickname });
+          }
+        });
+      }
+    }
+  });
+
+  var tracked = [], untracked = [];
+  (knownTickets || []).forEach(function(tk) {
+    var matches = matchedByTicket[String(tk.id).trim().toUpperCase()];
+    if (matches && matches.length) {
+      tracked.push({ ticketId: tk.id, ticketTitle: tk.title, redheimRows: matches });
+    } else {
+      untracked.push(tk.id);
+    }
+  });
+
+  return { tracked: tracked, untracked: untracked, orphaned: orphaned, implicitOrphaned: implicitOrphaned };
+}
+
 function renderTicketReviewPage() {
   var container = document.getElementById('pt');
   if (!container) return;
@@ -5009,11 +5074,17 @@ function renderTicketReviewPage() {
   }
 
   var td = TICKET_DATA;
-  var untracked = td.untracked || [];
-  var tracked   = td.tracked   || [];
-  var orphaned  = td.orphaned  || [];
-  var implicit  = td.implicitOrphaned || [];
-  var tickets   = td.tickets   || [];
+  var tickets = td.tickets || [];
+  // Redhelm-side half (tracked/untracked/orphaned/implicitOrphaned) is
+  // recomputed live against the Firestore listener's own rows whenever
+  // they're available; falls back to the frozen build-time values only if
+  // the listener hasn't populated window.fsLastRows yet (e.g. not signed in).
+  var liveRows = window.fsLastRows;
+  var live = liveRows ? liveTicketCrossRef(tickets) : null;
+  var untracked = live ? live.untracked : (td.untracked || []);
+  var tracked   = live ? live.tracked   : (td.tracked   || []);
+  var orphaned  = live ? live.orphaned  : (td.orphaned  || []);
+  var implicit  = live ? live.implicitOrphaned : (td.implicitOrphaned || []);
 
   // Build ticket title lookup
   var ticketTitleMap = {};
@@ -5126,7 +5197,11 @@ function renderTicketReviewPage() {
 
   // ── Built-at footer ────────────────────────────────────────────────────────
   var footer = td.builtAt
-    ? '<div class="ticket-built-at">Ticket data as of: ' + escapeHtml(td.builtAt) + '</div>'
+    ? '<div class="ticket-built-at">Known ticket list as of: ' + escapeHtml(td.builtAt) +
+      (live
+        ? ' · Redhelm match is live (' + liveRows.length + ' rows)'
+        : ' · Redhelm match not live — sign in to load Firestore, otherwise showing the frozen match from that same build')
+      + '</div>'
     : '';
 
   container.innerHTML =
