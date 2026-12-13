@@ -3915,22 +3915,22 @@ var INTAKE_SOURCE_OPTS = [
   'Q3 PLANNER 2026'
 ];
 
-// AssignedTo options for intake rows: quarter-level sentinel + all 12 month markers.
-// Week-of MM.DD values are not offered here — intake rows are unscheduled vocabulary;
-// they get a real date assignment during the next dashboard build after import.
-var INTAKE_AT_OPTS = [
-  'Q3','Q4',
-  '01 JAN','02 FEB','03 MAR','04 APR','05 MAY','06 JUN',
-  '07 JULY','08 AUG','09 SEPT','10 OCT','11 NOV','12 DEC'
-];
-
-// v21: default = quarter containing TODAY (curQ is e.g. '2026-Q4'), falling back to Q3 if that value is not offered.
-function intakeDefaultQuarter(){var q='Q'+String(curQ).slice(-1);return INTAKE_AT_OPTS.indexOf(q)>=0?q:'Q3';}
-function intakeAssignedToSelect(id, val) {
-  var cur = val || intakeDefaultQuarter();
-  return '<select id="'+id+'">'+
-    INTAKE_AT_OPTS.map(function(v){
-      return '<option value="'+esc(v)+'"'+(v===cur?' selected':'')+'>'+esc(v)+'</option>';
+// Real-Monday AssignedTo picker for every Intake form (2026-12-12). Replaces
+// the old coarse quarter/month sentinel (INTAKE_AT_OPTS: 'Q4', '11 NOV', …),
+// which was correct for the OLD intake pipeline — those rows were just
+// staged vocabulary, picked up and given a real date by the next dashboard
+// build. That build step is gone now: New Nickname/New GoalStatus/New Task
+// all write a live Firestore doc immediately, and a sentinel value doesn't
+// match any entry in MONDAYS, so a doc created with one never shows up on
+// Quarter/Month/Week/Day. Shares fsWeekOptions()/fsIsoWeek() with the
+// Edit-fields panel so there's exactly one definition of "a week" on the
+// whole board. Defaults to the current week when no value is passed.
+function intakeWeekSelect(id, val) {
+  var cur = val || monday(TODAY);
+  var opts = fsWeekOptions();
+  return '<select id="'+id+'" class="intake-sel">'+
+    opts.map(function(o){
+      return '<option value="'+esc(o.v)+'"'+(o.v===cur?' selected':'')+'>'+esc(o.label)+'</option>';
     }).join('')+
     '</select>';
 }
@@ -4166,6 +4166,7 @@ function createTask(prefix) {
   var ticketId = (ticketSel && ticketSel.value && ticketSel.value !== '__manual__')
     ? ticketSel.value
     : ((ticketManual && ticketManual.value) || '').trim();
+  var assignedTo = (document.getElementById(prefix+'-assignedto')||{}).value||'';
   var desc = ((document.getElementById(prefix+'-desc')||{}).value||'').trim();
   if(!domain){alert('Domain is required.');return;}
   if(!title){alert('Title is required.');return;}
@@ -4173,7 +4174,7 @@ function createTask(prefix) {
   window.fsCreateTask({
     domain: domain.trim(), nickname: nickname || null, goalStatus: goalStatus || null,
     title: title, planDate: planDate || null, ticketId: ticketId || null,
-    description: desc || null
+    assignedTo: assignedTo || null, description: desc || null
   }).then(function(id){
     intakeSetStatus(prefix+'-status', 'Created as ID ' + id + '.', false);
     document.getElementById(prefix+'-title').value = '';
@@ -4199,6 +4200,16 @@ function taskFormHTML(prefix) {
   h+='<div class="intake-field"><label>Plan date</label><input id="'+prefix+'-plandate" type="date"></div>';
   h+='<div class="intake-field"><label>Ticket ID</label><div id="'+prefix+'-ticketwrap"><input id="'+prefix+'-ticket-manual" type="text" placeholder="e.g. 0803184" style="font-family:monospace"></div></div>';
   h+='<div class="intake-field"><label>Description</label><textarea id="'+prefix+'-desc" placeholder="Optional"></textarea></div>';
+  h+='</div>';
+  // AssignedTo (2026-12-12) — a Task created with no Plan date used to fall
+  // back to AssignedTo:null (intentionally "unscheduled"), which is correct
+  // for a task that really has no week yet, but there was no way to instead
+  // just PICK a week directly without also setting a Plan date. This picker
+  // fixes that: fsCreateTask still derives AssignedTo from Plan date when
+  // one is given (keeping the two in sync, per its own 2026-12-10 rule), and
+  // only falls back to this field's pick when Plan date is left blank.
+  h+='<div class="intake-form" style="grid-template-columns:1fr auto;margin-top:0">';
+  h+='<div class="intake-field"><label>AssignedTo (used when no plan date)</label>'+intakeWeekSelect(prefix+'-assignedto')+'</div>';
   h+='<button class="intake-add-btn" onclick="createTask(\''+prefix+'\')">+ Create</button>';
   h+='</div>';
   h+='<div id="'+prefix+'-status" class="intake-status"></div>';
@@ -4237,7 +4248,7 @@ function renderIntakePage() {
   h+='<div class="intake-field"><label>Source</label>'+intakeSourceSelect('ink-nk-source','task')+'</div>';
   h+='</div>';
   h+='<div class="intake-form" style="grid-template-columns:1fr 1fr 1fr auto;margin-top:0">';
-  h+='<div class="intake-field"><label>AssignedTo</label>'+intakeAssignedToSelect('ink-nk-assignedto',intakeDefaultQuarter())+'</div>';
+  h+='<div class="intake-field"><label>AssignedTo</label>'+intakeWeekSelect('ink-nk-assignedto')+'</div>';
   h+='<div class="intake-field"><label>Ticket ID</label><input id="ink-nk-ticketid" type="text" placeholder="e.g. 0803184" style="font-family:monospace"></div>';
   h+='<div class="intake-field"><label>Description</label><textarea id="ink-nk-desc" placeholder="Optional notes about this nickname"></textarea></div>';
   h+='<button class="intake-add-btn" onclick="intakeStageNickname()">+ Create</button>';
@@ -4256,7 +4267,7 @@ function renderIntakePage() {
   h+='<div class="intake-field"><label>Source</label>'+intakeSourceSelect('ink-gs-source','GOAL1')+'</div>';
   h+='</div>';
   h+='<div class="intake-form" style="grid-template-columns:1fr 1fr 1fr auto;margin-top:0">';
-  h+='<div class="intake-field"><label>AssignedTo</label>'+intakeAssignedToSelect('ink-gs-assignedto',intakeDefaultQuarter())+'</div>';
+  h+='<div class="intake-field"><label>AssignedTo</label>'+intakeWeekSelect('ink-gs-assignedto')+'</div>';
   h+='<div class="intake-field"><label>Ticket ID</label><input id="ink-gs-ticketid" type="text" placeholder="e.g. 0803184" style="font-family:monospace"></div>';
   h+='<div class="intake-field"><label>Description</label><textarea id="ink-gs-desc" placeholder="Optional notes about this GoalStatus"></textarea></div>';
   h+='<button class="intake-add-btn" onclick="intakeStageGoalStatus()">+ Create</button>';
