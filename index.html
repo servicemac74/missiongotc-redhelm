@@ -5413,14 +5413,19 @@ function fsSnapHour(etHour){
   var candidates = FS_HOURS.filter(function(h){ return h <= etHour; });
   return candidates.length ? Math.max.apply(null, candidates) : null;
 }
-function fsDisplayDate(date){
+// fsRawUTCStr: formats a Date (a real UTC instant, from a Firestore
+// Timestamp) into the legacy comma-free 'M/D/YYYY H:MM:SS AM/PM' UTC string
+// the classic detail panel's parseUTC()/rawToET() were built to parse.
+// Replaces fsDisplayDate (found 2026-12-12), which formatted the same
+// instant in America/New_York with a comma — parseUTC's regex doesn't match
+// a comma, so rawToET() silently failed and the panel fell back to showing
+// that ET string with a hardcoded "+ ' UTC'" label, mislabeling Created/
+// Modified/plan date/exec date as UTC when they were actually ET.
+function fsRawUTCStr(date){
   if (!date) return null;
-  var fmt = new Intl.DateTimeFormat('en-US', {
-    timeZone: 'America/New_York',
-    year: 'numeric', month: 'numeric', day: 'numeric',
-    hour: 'numeric', minute: '2-digit', second: '2-digit', hour12: true,
-  });
-  return fmt.format(date);
+  var h = date.getUTCHours(), h12 = h % 12 || 12, ap = h < 12 ? 'AM' : 'PM';
+  return (date.getUTCMonth()+1) + '/' + date.getUTCDate() + '/' + date.getUTCFullYear() + ' ' +
+    h12 + ':' + String(date.getUTCMinutes()).padStart(2,'0') + ':' + String(date.getUTCSeconds()).padStart(2,'0') + ' ' + ap;
 }
 
 function fsQualifies(r){
@@ -5463,7 +5468,7 @@ function fsBuildTask(r){
     var v = r[k];
     if (FS_TS_FIELDS.has(k)){
       var d = fsToDateOrNull(v);
-      f[k] = d ? fsDisplayDate(d) : null;
+      f[k] = d ? fsRawUTCStr(d) : null;
     } else {
       var sv = fsNz(v);
       f[k] = sv !== '' ? sv : null;
