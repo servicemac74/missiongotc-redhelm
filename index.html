@@ -701,6 +701,7 @@ h1{font-family:Space Grotesk,sans-serif;font-size:25px;font-weight:700;letter-sp
 .ticket-row:last-child{border-bottom:none}
 .ticket-row-id{font-family:monospace;font-weight:600;font-size:.88rem;color:#333}
 .ticket-row-title{color:#555}
+.ticket-row-meta{font-size:.82rem;color:#888}
 .ticket-row-match{font-size:.82rem;color:#2e7d32;margin-top:.15rem}
 .ticket-row-match span{background:#e8f5e9;border-radius:3px;padding:.1rem .4rem;margin-right:.35rem;display:inline-block;margin-top:.1rem}
 .ticket-row-warn{font-size:.82rem;color:#e65100;margin-top:.15rem}
@@ -709,6 +710,10 @@ h1{font-family:Space Grotesk,sans-serif;font-size:25px;font-weight:700;letter-sp
 .ticket-empty-state .tes-head{font-size:1rem;font-weight:600;color:#666;margin-bottom:.5rem}
 .ticket-empty-state .tes-body{font-size:.88rem;line-height:1.5;max-width:420px;margin:0 auto}
 .ticket-built-at{font-size:.78rem;color:#aaa;text-align:right;margin-top:1rem}
+.ticket-import{background:white;border:1px solid #ddd;border-radius:6px;padding:.9rem 1.1rem;margin-bottom:1.5rem}
+.ticket-import-label{font-size:.88rem;font-weight:600;color:#444;display:flex;flex-direction:column;gap:.5rem}
+.ticket-import-label input[type=file]{font-size:.85rem}
+.ticket-import-status{font-size:.82rem;color:#666;margin-top:.5rem;min-height:1.1em}
 .ticket-sub-hd{font-size:.82rem;font-weight:600;color:#555;padding:.5rem 1rem .25rem;border-top:1px solid #f0f0f0;margin-top:.25rem}
 .ticket-sub-hd:first-of-type{border-top:none;margin-top:0}
 .ticket-sub-empty{padding:.4rem 1rem;font-size:.85rem;color:#999;font-style:italic}
@@ -5074,7 +5079,19 @@ function renderTicketReviewPage() {
   }
 
   var td = TICKET_DATA;
-  var tickets = td.tickets || [];
+  // Ticket universe: prefer Redhelm-Tickets-Collection-01 (live, added
+  // 2026-12-13 — see fsStartTicketListener()/fsImportTickets()) over the
+  // frozen TICKET_DATA.tickets blob baked in at deploy time. open:false
+  // means closed-by-omission from a later import, not deleted — excluded
+  // from "open tickets in system" the same way a closed ticket would be.
+  var liveTicketRows = window.fsLastTicketRows;
+  var tickets = (liveTicketRows && liveTicketRows.length)
+    ? liveTicketRows.filter(function(r){ return r.open !== false; }).map(function(r){
+        return { id: r.id, title: r.title || '', priority: r.priority || '', agent: r.agent || '',
+          date_created: r.dateCreated || '', client: r.client || '', status: r.status || '',
+          category: r.category || '', workflowStage: r.workflowStage || '' };
+      })
+    : (td.tickets || []);
   // Redhelm-side half (tracked/untracked/orphaned/implicitOrphaned) is
   // recomputed live against the Firestore listener's own rows whenever
   // they're available; falls back to the frozen build-time values only if
@@ -5086,9 +5103,11 @@ function renderTicketReviewPage() {
   var orphaned  = live ? live.orphaned  : (td.orphaned  || []);
   var implicit  = live ? live.implicitOrphaned : (td.implicitOrphaned || []);
 
-  // Build ticket title lookup
-  var ticketTitleMap = {};
-  tickets.forEach(function(tk) { ticketTitleMap[String(tk.id)] = tk.title || ''; });
+  // Build a per-ticket metadata lookup (title + whatever enrichment fields
+  // the live import carried — client/status/category — blank for any of
+  // those on the pre-collection fallback, which never had them).
+  var ticketMeta = {};
+  tickets.forEach(function(tk) { ticketMeta[String(tk.id)] = tk; });
 
   // ── Summary stats ──────────────────────────────────────────────────────────
   var totalOrphaned = orphaned.length + implicit.length;
@@ -5116,10 +5135,12 @@ function renderTicketReviewPage() {
   var untrackedRows = untracked.length === 0
     ? '<div class="ticket-row" style="color:#2e7d32;font-style:italic">All open tickets have Redhelm coverage ✓</div>'
     : untracked.map(function(tid) {
-        var title = ticketTitleMap[String(tid)] || '';
+        var tk = ticketMeta[String(tid)] || {};
+        var metaBits = [tk.client, tk.status, tk.priority].filter(Boolean).join(' · ');
         return '<div class="ticket-row">' +
           '<div><span class="ticket-row-id">' + escapeHtml(String(tid)) + '</span></div>' +
-          (title ? '<div class="ticket-row-title">' + escapeHtml(title) + '</div>' : '') +
+          (tk.title ? '<div class="ticket-row-title">' + escapeHtml(tk.title) + '</div>' : '') +
+          (metaBits ? '<div class="ticket-row-meta">' + escapeHtml(metaBits) + '</div>' : '') +
           '<div class="ticket-row-warn">⚠ No Redhelm goal or task references this ticket — resolve in chat with Claude</div>' +
         '</div>';
       }).join('');
@@ -5195,23 +5216,138 @@ function renderTicketReviewPage() {
       implicitRows +
     '</div>';
 
-  // ── Built-at footer ────────────────────────────────────────────────────────
-  var footer = td.builtAt
-    ? '<div class="ticket-built-at">Known ticket list as of: ' + escapeHtml(td.builtAt) +
+  // ── Weekly import control (added 2026-12-13) ───────────────────────────────
+  // Writes straight to Redhelm-Tickets-Collection-01 — no code edit or deploy
+  // needed to refresh the ticket list anymore, unlike the old TICKET_DATA blob.
+  var importHtml =
+    '<div class="ticket-import">' +
+      '<label class="ticket-import-label">Import this week\'s ticket export (CSV)' +
+        '<input type="file" accept=".csv" id="ticketImportFile" onchange="handleTicketImportFile(this)">' +
+      '</label>' +
+      '<div id="ticketImportStatus" class="ticket-import-status"></div>' +
+    '</div>';
+
+  // ── Built-at / last-import footer ───────────────────────────────────────────
+  var ticketSourceNote;
+  if (liveTicketRows && liveTicketRows.length) {
+    var latest = null;
+    liveTicketRows.forEach(function(r){
+      var d = (r.importedAt && typeof r.importedAt.toDate === 'function') ? r.importedAt.toDate() : null;
+      if (d && (!latest || d > latest)) latest = d;
+    });
+    ticketSourceNote = 'Ticket list is live (Redhelm-Tickets-Collection-01)' +
+      (latest ? ' · last import: ' + escapeHtml(latest.toLocaleString()) : '');
+  } else {
+    ticketSourceNote = 'Ticket list not live yet — showing the frozen build from ' +
+      escapeHtml(td.builtAt || 'an earlier deploy') + '. Import a fresh export above to start it.';
+  }
+  var footer =
+    '<div class="ticket-built-at">' + ticketSourceNote +
       (live
         ? ' · Redhelm match is live (' + liveRows.length + ' rows)'
-        : ' · Redhelm match not live — sign in to load Firestore, otherwise showing the frozen match from that same build')
-      + '</div>'
-    : '';
+        : ' · Redhelm match not live — sign in to load Firestore')
+      + '</div>';
 
   container.innerHTML =
     '<div class="ticket-review-page">' +
+      importHtml +
       summaryHtml +
       untrackedPanel +
       trackedPanel +
       orphanedPanel +
       footer +
     '</div>';
+}
+
+// ── Ticket CSV import (added 2026-12-13) ────────────────────────────────────
+// A small, self-contained quoted-field CSV parser — same shape ticket
+// exports have always used (quotes only around fields containing commas).
+// Kept local to this feature rather than reused from elsewhere in the file;
+// nothing else here parses CSV.
+function parseTicketCSVLine(line) {
+  var out = [], cur = '', inQ = false;
+  for (var i = 0; i < line.length; i++) {
+    var c = line[i];
+    if (inQ) {
+      if (c === '"') { if (line[i+1] === '"') { cur += '"'; i++; } else inQ = false; }
+      else cur += c;
+    } else {
+      if (c === '"') inQ = true;
+      else if (c === ',') { out.push(cur); cur = ''; }
+      else cur += c;
+    }
+  }
+  out.push(cur);
+  return out;
+}
+// parseTicketCSV: maps the ticketing system's own column names (confirmed
+// 2026-12-13 against Chris's export) to the fields fsImportTickets() writes.
+// Skips a malformed row (wrong column count) rather than failing the whole
+// import — one bad line shouldn't block the other ~90.
+function parseTicketCSV(text) {
+  var lines = text.split(/\r?\n/).filter(function(l){ return l.length > 0; });
+  if (lines.length < 2) return [];
+  var header = parseTicketCSVLine(lines[0]).map(function(h){ return h.replace(/^﻿/, '').trim(); });
+  var idx = {};
+  header.forEach(function(h, i){ idx[h] = i; });
+  var required = ['ID', 'Summary'];
+  var missing = required.filter(function(k){ return idx[k] === undefined; });
+  if (missing.length) throw new Error('Missing expected column(s): ' + missing.join(', '));
+  function col(cols, name){ return idx[name] !== undefined ? (cols[idx[name]] || '').trim() : ''; }
+  var out = [];
+  for (var i = 1; i < lines.length; i++) {
+    var cols = parseTicketCSVLine(lines[i]);
+    if (cols.length !== header.length) continue;
+    var id = col(cols, 'ID');
+    if (!id) continue;
+    out.push({
+      id: id, title: col(cols, 'Summary'), client: col(cols, 'Client'), status: col(cols, 'Status Icon'),
+      priority: col(cols, 'Priority'), agent: col(cols, 'Agent'), category: col(cols, 'Category'),
+      workflowStage: col(cols, 'Workflow Stage'), ticketType: col(cols, 'Ticket Type'),
+      dateCreated: col(cols, 'Date Created'), dateClosed: col(cols, 'Date Closed'), team: col(cols, 'Team'),
+      targetDate: col(cols, 'Target Date'), division: col(cols, 'Division'), ticketSource: col(cols, 'Ticket Source'),
+      actionTimeTaken: col(cols, 'Action Time Taken')
+    });
+  }
+  return out;
+}
+function handleTicketImportFile(input) {
+  var file = input.files && input.files[0];
+  var statusEl = document.getElementById('ticketImportStatus');
+  if (!file || !statusEl) return;
+  statusEl.textContent = 'Reading ' + file.name + '…';
+  var reader = new FileReader();
+  reader.onload = function(e) {
+    var tickets;
+    try {
+      tickets = parseTicketCSV(String(e.target.result));
+    } catch (err) {
+      statusEl.textContent = 'Could not parse file: ' + err.message;
+      return;
+    }
+    if (!tickets.length) {
+      statusEl.textContent = 'No ticket rows found in that file.';
+      return;
+    }
+    if (!window.fsImportTickets) {
+      statusEl.textContent = 'Firestore write helper not available — reload the page.';
+      return;
+    }
+    statusEl.textContent = 'Importing ' + tickets.length + ' tickets…';
+    window.fsImportTickets(tickets).then(function(summary) {
+      statusEl.textContent = 'Imported ' + summary.imported + ' tickets' +
+        (summary.closedByOmission ? ' · ' + summary.closedByOmission + ' marked closed (missing from this export)' : '') + '.';
+      input.value = '';
+      // Give the ticket listener's own onSnapshot a moment to echo the write
+      // back (same assumption fsWriteTaskFields makes for task writes), then
+      // redraw this tab with it rather than waiting for the next tab switch.
+      setTimeout(renderTicketReviewPage, 1200);
+    }).catch(function(err) {
+      statusEl.textContent = 'Import failed: ' + err.message;
+    });
+  };
+  reader.onerror = function() { statusEl.textContent = 'Could not read that file.'; };
+  reader.readAsText(file);
 }
 
 
@@ -5383,7 +5519,8 @@ import {
   getAuth, signInWithEmailAndPassword, onAuthStateChanged
 } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-auth.js";
 import {
-  getFirestore, collection, onSnapshot, doc, updateDoc, setDoc, runTransaction, serverTimestamp
+  getFirestore, collection, onSnapshot, doc, updateDoc, setDoc, runTransaction, serverTimestamp,
+  writeBatch, getDocs
 } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-firestore.js";
 
 // ============================================================
@@ -5442,6 +5579,11 @@ const FS_CONFIG = {
   messagingSenderId: "328149347044",
 };
 const FS_COLLECTION = 'Redhelm-Tasks-Collection-01';
+// Weekly ticket-export import target (added 2026-12-13), replacing the
+// TICKET_DATA blob baked into index.html at deploy time — see
+// fsStartTicketListener()/fsImportTickets() below and the matching
+// firestore.rules entry (redhelm-task-tracker-ops).
+const FS_TICKET_COLLECTION = 'Redhelm-Tickets-Collection-01';
 
 const fsApp = initializeApp(FS_CONFIG, 'redhelm-live');
 const fsAuth = getAuth(fsApp);
@@ -5638,6 +5780,56 @@ function fsStartListener(){
     fsSetStatus('offline', 'firestore error: ' + err.message);
   });
 }
+
+// Ticket collection: a plain listener only — no board/placement processing,
+// just raw rows for renderTicketReviewPage()'s liveTicketCrossRef() to read.
+// Started alongside fsStartListener() in onAuthStateChanged below.
+var fsTicketUnsub = null;
+function fsStartTicketListener(){
+  if (fsTicketUnsub) return;
+  fsTicketUnsub = onSnapshot(collection(fsDb, FS_TICKET_COLLECTION), function(snap){
+    window.fsLastTicketRows = snap.docs.map(function(d){ return Object.assign({ id: d.id }, d.data()); });
+  }, function(err){
+    console.error('Ticket Firestore listener error:', err);
+  });
+}
+
+// fsImportTickets: upserts a freshly-parsed weekly export into
+// Redhelm-Tickets-Collection-01, keyed by the ticket system's own ID (same
+// pattern as task docs keyed by their own SharePoint ID). A ticket present
+// in a previous import but missing from this one is marked open:false
+// (closed by omission) rather than deleted — matches the vault's own
+// never-delete convention and Redhelm-Tasks-Collection-01's own rule.
+// Caller (handleTicketImportFile in the classic script) already parsed the
+// CSV; this only writes.
+window.fsImportTickets = function(tickets){
+  var seen = {};
+  tickets.forEach(function(t){ seen[t.id] = true; });
+  return getDocs(collection(fsDb, FS_TICKET_COLLECTION)).then(function(snap){
+    var batch = writeBatch(fsDb);
+    var closedCount = 0;
+    snap.docs.forEach(function(d){
+      if (!seen[d.id] && d.data().open !== false){
+        batch.set(doc(fsDb, FS_TICKET_COLLECTION, d.id), { open: false }, { merge: true });
+        closedCount++;
+      }
+    });
+    tickets.forEach(function(t){
+      batch.set(doc(fsDb, FS_TICKET_COLLECTION, t.id), {
+        title: t.title || null, client: t.client || null, status: t.status || null,
+        priority: t.priority || null, agent: t.agent || null, category: t.category || null,
+        workflowStage: t.workflowStage || null, ticketType: t.ticketType || null,
+        dateCreated: t.dateCreated || null, dateClosed: t.dateClosed || null,
+        team: t.team || null, targetDate: t.targetDate || null, division: t.division || null,
+        ticketSource: t.ticketSource || null, actionTimeTaken: t.actionTimeTaken || null,
+        open: true, importedAt: serverTimestamp()
+      });
+    });
+    return batch.commit().then(function(){
+      return { imported: tickets.length, closedByOmission: closedCount };
+    });
+  });
+};
 
 // ---- Direct writes ----
 // One doc-by-ID updateDoc per interaction. No staging, no diff/batch step —
@@ -5885,6 +6077,7 @@ onAuthStateChanged(fsAuth, function(user){
   if (user){
     if (overlay) overlay.remove();
     fsStartListener();
+    fsStartTicketListener();
   } else {
     fsSetStatus('offline', 'firestore: sign in required');
     fsBuildOverlay();
