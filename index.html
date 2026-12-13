@@ -463,6 +463,10 @@ h1{font-family:Space Grotesk,sans-serif;font-size:25px;font-weight:700;letter-sp
 .intake-table td{padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top;}
 .intake-table tr:hover td{background:var(--hover);}
 .intake-empty{font-family:'IBM Plex Mono',monospace;font-size:11px;color:var(--muted);padding:12px 0;font-style:italic;}
+.intake-ref-list{font-family:'IBM Plex Mono',monospace;font-size:11px;color:var(--muted);margin:4px 0 12px;padding:8px 10px;border:1px solid var(--line);border-radius:3px;max-height:110px;overflow-y:auto;}
+.intake-ref-label{font-weight:600;letter-spacing:.04em;margin-bottom:4px;}
+.intake-ref-item{padding:1px 0;}
+.intake-status{font-family:'IBM Plex Mono',monospace;font-size:11px;min-height:16px;margin-top:6px;}
 .intake-del{font-family:'IBM Plex Mono',monospace;font-size:10px;color:var(--muted);background:none;border:none;cursor:pointer;padding:2px 6px;border-radius:2px;}
 .intake-del:hover{color:var(--ink);background:var(--line);}
 .intake-badge{display:inline-block;font-family:'IBM Plex Mono',monospace;font-size:9px;padding:2px 6px;border-radius:2px;border:1px solid var(--line);color:var(--muted);margin-left:6px;}
@@ -618,6 +622,9 @@ h1{font-family:Space Grotesk,sans-serif;font-size:25px;font-weight:700;letter-sp
 .note-date-fields input[type="date"]:focus{outline:none;border-color:#0066cc;box-shadow:0 0 0 2px rgba(0,102,204,.1)}
 
 /* === NOTES COMPONENT === */
+.quick-task-panel{margin-top:2rem;border-top:2px solid #ddd;padding-top:1rem;margin-bottom:1rem}
+.quick-task-panel:empty{display:none}
+.quick-task-panel .intake-section-title{margin-bottom:10px}
 #notesComponent{margin-top:2rem;border-top:2px solid #ddd;padding-top:1rem;margin-bottom:1rem}
 .notes-section{margin-bottom:1.5rem;background:#f9f9f9;border-radius:4px;padding:1rem;border:1px solid #e0e0e0;transition:all .2s ease}
 .notes-section.collapsed{padding:.5rem 1rem;min-height:32px}
@@ -996,6 +1003,12 @@ h1{font-family:Space Grotesk,sans-serif;font-size:25px;font-weight:700;letter-sp
 <div class="page" id="pi"></div>
 <div class="page" id="pt"></div>
 <div class="park" id="park"></div>
+<!-- QUICK-ADD TASK PANEL (2026-12-12) — Week/Day views, next to Notes.
+     Creates a real task directly in Firestore (fsCreateTask), same form as
+     the Intake tab's New Task section (taskFormHTML, prefix 'qt-tk'). Notes
+     itself is untouched — this is a second, independent way to add a task,
+     not a replacement. -->
+<section id="quickTaskPanel" class="quick-task-panel"></section>
 <!-- NOTES COMPONENT -->
 <section id="notesComponent" class="notes-component">
   <div class="notes-section notes-morning" id="notesMorning">
@@ -1081,6 +1094,36 @@ var SCHEMA_VERSION=6;
 // DRAGGED, OPEN, SELECTED: UI interaction state (drag in progress, open panel ID, bulk select set).
 var TASKS=D.tasks, ORIG=JSON.stringify(TASKS);
 var DRAGGED=false, OPEN=null, SELECTED=new Set();
+// EDIT_MODE (2026-12-12, ported from mcd-dashboard-live.html's Week 50 item 3,
+// built there 2026-12-08): id of the task currently showing the field-edit
+// form in the detail panel, or null. Dropdown fields (Domain, SubTaskName,
+// GoalStatus, SOURCE) render as <select>, not free text, since their values
+// are categorical. AssignedTo is NOT a free-standing field — it's derived
+// from the card's board position (t.date/t._placed) via calcAT(), same value
+// dragging the card already writes — so its editor is a dropdown of real
+// weeks (EDIT_WEEK_FIELDS); picking one MOVES the card (same offset-preserving
+// logic as the data-drop="week" handler in wire()) and writes AssignedTo/plan
+// date/exec date together via fsPatchForMove(), never AssignedTo alone.
+var EDIT_MODE=null;
+var EDIT_FIELDS=['Title','AssignedTo','Domain','Nickname','SOURCE','SubTaskName','GoalStatus','Description','URL','Ticket ID','plan duration'];
+var EDIT_SELECT_FIELDS=['Domain','SOURCE','SubTaskName','GoalStatus'];
+var EDIT_WEEK_FIELDS=['AssignedTo'];
+
+// fsIsoWeek: ISO week number (Monday start) for a Monday date string.
+// Deliberately UTC-only — mk()/addD() already produce UTC-midnight Dates.
+function fsIsoWeek(ds){
+  var d=mk(ds), dayNum=d.getUTCDay()||7;
+  d.setUTCDate(d.getUTCDate()+4-dayNum);
+  var yearStart=new Date(Date.UTC(d.getUTCFullYear(),0,1));
+  return Math.ceil((((d-yearStart)/86400000)+1)/7);
+}
+// fsWeekOptions: every Monday this board already knows about (reuses MONDAYS,
+// declared further down in the Navigation section — safe, since this function
+// is only ever CALLED later at runtime, after MONDAYS has been assigned).
+// Label includes the year explicitly since ISO week numbers reset every January.
+function fsWeekOptions(){
+  return MONDAYS.map(function(w){ return {v:w,label:'Week '+fsIsoWeek(w)+' '+w.slice(0,4)+' — '+fmt(w)}; });
+}
 
 // ── Cross-session carry-forward ──────────────────────────────────────────────
 // carryFwd: stores change records loaded from a prior save file.
@@ -2206,6 +2249,12 @@ function setView(v){
   // Show notes only on week and day views
   var nc = document.getElementById('notesComponent');
   if (nc) nc.style.display = (v==='w'||v==='d') ? '' : 'none';
+  // Quick-add Task panel (2026-12-12) — same visibility rule as Notes, next
+  // to it, on Week/Day views only. Regenerated on every visit so its
+  // Domain/Nickname/Goal dropdowns stay current with the live snapshot.
+  var qtp = document.getElementById('quickTaskPanel');
+  if (qtp) qtp.style.display = (v==='w'||v==='d') ? '' : 'none';
+  if (v==='w'||v==='d') renderQuickTaskPanel();
   draw();
   if (typeof renderNotesSection === 'function') renderNotesSection();
 }
@@ -2584,9 +2633,120 @@ function openPanel(id){
   }
   document.getElementById('p-when').textContent=when;
   // v20: Mark missed / Undo missed (open real tasks only); v22: Cancel task / Undo cancel (open real tasks, floors included)
-  document.getElementById('p-actions').innerHTML=t.complete?'':
-    '<button type="button" id="p-miss" class="'+(missedTasks[t.id]?'on':'')+'">'+(missedTasks[t.id]?'Undo missed':'Mark missed')+'</button>'+
-    '<button type="button" id="p-cxl" class="cx-btn'+(cancelledTasks[t.id]?' on':'')+'">'+(cancelledTasks[t.id]?'Undo cancel':'Cancel task')+'</button>';
+  // pIsMissed/pIsCancelled also check the live SOURCE value directly (2026-12-12,
+  // matching mcd-dashboard-live.html's 2026-12-08 fix) — a row whose real SOURCE
+  // is already 'missed - task'/'cancelled - task'/'cancelled - floor' (written
+  // directly to Firestore in an earlier session, or echoed back by the live
+  // listener) should show "Undo", not "Mark", even when this session's own
+  // missedTasks/cancelledTasks map was never touched for it.
+  var pIsMissed=missedTasks[t.id]||t.f.SOURCE==='missed - task';
+  var pIsCancelled=cancelledTasks[t.id]||t.f.SOURCE==='cancelled - task'||t.f.SOURCE==='cancelled - floor';
+  document.getElementById('p-actions').innerHTML=(t.complete?'':
+    '<button type="button" id="p-miss" class="'+(pIsMissed?'on':'')+'">'+(pIsMissed?'Undo missed':'Mark missed')+'</button>'+
+    '<button type="button" id="p-cxl" class="cx-btn'+(pIsCancelled?' on':'')+'">'+(pIsCancelled?'Undo cancel':'Cancel task')+'</button>')+
+    '<button type="button" id="p-edit">'+(EDIT_MODE===id?'Editing…':'Edit fields')+'</button>';
+  var pmEl0=document.getElementById('p-miss'); if(pmEl0)pmEl0.addEventListener('click',function(){toggleMissed(id);});
+  var pcEl0=document.getElementById('p-cxl'); if(pcEl0)pcEl0.addEventListener('click',function(){toggleCancelled(id);});
+  document.getElementById('p-edit').addEventListener('click',function(){EDIT_MODE=(EDIT_MODE===id?null:id);openPanel(id);});
+
+  // ── Field-edit form (ported 2026-12-12 from mcd-dashboard-live.html's Week
+  // 50 item 3, built there 2026-12-08) ──────────────────────────────────────
+  if(EDIT_MODE===id){
+    var eh='<div class="p-sec">Edit fields</div>';
+    EDIT_FIELDS.forEach(function(k){
+      var cur=t.f[k]==null?'':t.f[k];
+      var isSelect=EDIT_SELECT_FIELDS.indexOf(k)>=0;
+      var isWeek=EDIT_WEEK_FIELDS.indexOf(k)>=0;
+      var ctl;
+      if(isWeek){
+        // Deliberately does NOT offer Week Zero/unscheduled here — that
+        // transition also clears t.hour and has its own drop zone in
+        // Month/Quarter view; this control is "move between real weeks"
+        // only. A blank selection is always "no change", never an unschedule.
+        var curMon=(t._placed&&t.date)?monday(t.date):'';
+        var optHtml='<option value=""'+(curMon===''?' selected':'')+'>'+(curMon===''?'— unscheduled (week zero) —':'— choose a week —')+'</option>';
+        fsWeekOptions().forEach(function(o){ optHtml+='<option value="'+o.v+'"'+(o.v===curMon?' selected':'')+'>'+esc(o.label)+'</option>'; });
+        ctl='<select class="edt-week" data-field="'+esc(k)+'" data-cur="'+esc(curMon)+'" style="width:100%;box-sizing:border-box;padding:4px 6px;">'+optHtml+'</select>';
+      } else if(isSelect){
+        var opts=(k==='Domain')?window.fsDomainOptions:
+                  (k==='SubTaskName')?window.fsSubtaskOptions:
+                  (k==='SOURCE')?window.fsSourceOptions(t):
+                  window.fsGoalStatusOptions(t.f.Nickname); // GoalStatus
+        var optHtml='<option value=""'+(cur===''?' selected':'')+'>—</option>';
+        // Always include the task's current value even if it falls outside
+        // the curated/cascaded list — Save only writes on an actual change,
+        // so this never forces an edit just by opening the form.
+        var allOpts=opts.slice(); if(cur&&allOpts.indexOf(cur)<0)allOpts.unshift(cur);
+        allOpts.forEach(function(o){ optHtml+='<option value="'+esc(o)+'"'+(o===cur?' selected':'')+'>'+esc(o)+'</option>'; });
+        ctl='<select class="edt-input" data-field="'+esc(k)+'" style="width:100%;box-sizing:border-box;padding:4px 6px;">'+optHtml+'</select>';
+      } else {
+        ctl='<input type="text" class="edt-input" data-field="'+esc(k)+'" value="'+esc(cur)+'" style="width:100%;box-sizing:border-box;padding:4px 6px;">';
+      }
+      eh+='<div class="fld"><div class="fld-k">'+esc(k)+'</div>'+ctl+'</div>';
+    });
+    eh+='<div style="margin-top:10px;"><button type="button" id="p-edit-save" class="primary">Save</button> '+
+        '<button type="button" id="p-edit-cancel">Cancel</button></div>'+
+        '<div id="p-edit-err" style="color:#b23;font-size:12px;margin-top:8px;"></div>';
+    document.getElementById('p-body').innerHTML=eh;
+    document.getElementById('p-edit-cancel').addEventListener('click',function(){EDIT_MODE=null;openPanel(id);});
+    document.getElementById('p-edit-save').addEventListener('click',function(){
+      var patch={}, changed=false, newSource=null;
+      document.querySelectorAll('.edt-input').forEach(function(inp){
+        var k=inp.dataset.field, newVal=inp.value.trim();
+        var oldVal=t.f[k]==null?'':String(t.f[k]);
+        if(newVal===oldVal)return;
+        changed=true;
+        if(k==='SOURCE'){ newSource=newVal; return; } // handled separately below, via fsPatchForSource
+        if(k==='plan duration'){
+          var n=parseFloat(newVal);
+          patch[k]=(newVal===''?null:(isNaN(n)?oldVal:n));
+        } else {
+          patch[k]=(newVal===''?null:newVal);
+        }
+      });
+      var weekChanged=false;
+      var wkEl=document.querySelector('.edt-week');
+      if(wkEl){
+        var newMon=wkEl.value, curMon=wkEl.dataset.cur;
+        if(newMon!==''&&newMon!==curMon){ weekChanged=true; }
+      }
+      if(!changed&&!weekChanged){EDIT_MODE=null;openPanel(id);return;}
+      if(!window.fsWriteTaskFields){
+        document.getElementById('p-edit-err').textContent='Firestore write helper not available — reload the page.';
+        return;
+      }
+      if(weekChanged){
+        // Same move as dragging the card to this week: preserve the task's
+        // current day-of-week offset, land on the chosen week's Monday, then
+        // let fsPatchForMove recompute AssignedTo/plan date/exec date together.
+        var off=t.date?((mk(t.date).getUTCDay()+6)%7):0;
+        t.date=addD(newMon,off);
+        t._placed=true;
+        Object.assign(patch,window.fsPatchForMove(t));
+      }
+      if(newSource){
+        // Route through the same patch shape the Mark missed / Cancel /
+        // complete toggles use, and keep local state in sync the same way —
+        // this dropdown is just another way to set SOURCE, not a separate path.
+        Object.assign(patch, window.fsPatchForSource(t, newSource));
+        t.complete=(newSource==='complete - task');
+        if(newSource==='missed - task'){missedTasks[id]=true;}else{delete missedTasks[id];}
+        if(newSource==='cancelled - task'||newSource==='cancelled - floor'){cancelledTasks[id]=true;}else{delete cancelledTasks[id];}
+      }
+      // Optimistic local update so the panel reflects the save immediately —
+      // the live listener's own echo will reconcile t.f with the server shortly.
+      Object.keys(patch).forEach(function(k){ t.f[k]=patch[k]; });
+      window.fsWriteTaskFields(id, patch);
+      EDIT_MODE=null;
+      draw();
+      openPanel(id);
+    });
+    document.getElementById('panel').classList.add('on');
+    document.body.classList.add('pnl');
+    document.querySelectorAll('.card').forEach(function(el){el.classList.toggle('sel',el.dataset.id===id);});
+    return;
+  }
+
   var h='';
   getGroups().forEach(function(g){
     h+='<div class="p-sec">'+g[0]+'</div>';
@@ -2618,8 +2778,8 @@ function openPanel(id){
   });
   h+='<button class="copyall" id="p-copyall">Copy all fields as TSV</button>';
   document.getElementById('p-body').innerHTML=h;
-  var pmEl=document.getElementById('p-miss'); if(pmEl)pmEl.addEventListener('click',function(){toggleMissed(id);});
-  var pcEl=document.getElementById('p-cxl'); if(pcEl)pcEl.addEventListener('click',function(){toggleCancelled(id);});
+  // p-miss / p-cxl / p-edit are already wired above (shared with edit mode,
+  // since p-actions is now rendered once before the edit-mode branch).
   document.querySelectorAll('.fld-v[data-copy]').forEach(function(el){el.addEventListener('click',function(){copyVal(this,this.dataset.copy);});});
   document.getElementById('p-copyall').addEventListener('click',function(){
     var lines=[];getGroups().forEach(function(g){g[1].forEach(function(k){lines.push(k+'\t'+(liveVal(t,k)||''));});});
@@ -2945,6 +3105,35 @@ function getTicketOptions(selectedGoalStatus) {
     }
   });
   return opts;
+}
+
+/**
+ * Get existing 'Ticket ID' values already present on live TASKS docs matching
+ * the given Domain + Nickname + (optional) GoalStatus cascade. Unlike
+ * getTicketOptions() above (which cross-references the build-time TICKET_DATA
+ * artifact for goalStatus-only lookups), this reads the plain 'Ticket ID'
+ * field already on Redhelm-Tasks-Collection-01 docs directly — the same field
+ * fsCreateDoc now writes. Ported 2026-12-12 from mcd-dashboard-live.html,
+ * where it was built in MCD first as a rehearsal specifically for Redhelm —
+ * this is the real target: many tickets, hard to find by scouring, so seeing
+ * every ticket ID already used under a Domain+Nickname(+Goal) matters more
+ * here than it did there. GoalStatus narrows further when given; omit it to
+ * see every ticket under a Domain+Nickname.
+ */
+function getTicketIdOptions(domain, nickname, goalStatus) {
+  if (!domain || !nickname) return [];
+  var seen = {}; var out = [];
+  TASKS.forEach(function(t){
+    var f = t.f || {};
+    var d = (f['Domain']||'').trim(), n = (f['Nickname']||'').trim();
+    var gs = (f['GoalStatus']||'').trim();
+    var tid = (f['Ticket ID']||'').toString().trim();
+    if (!tid || seen[tid]) return;
+    if (d !== domain.trim() || n !== nickname.trim()) return;
+    if (goalStatus && gs !== goalStatus.trim()) return;
+    seen[tid] = true; out.push(tid);
+  });
+  return out.sort();
 }
 
 /**
@@ -3772,6 +3961,29 @@ function intakeSourceSelect(id, val) {
     '</select>';
 }
 
+// intakeRefList: read-only reference list of existing live values, shown below
+// a naming-convention-sensitive field (new Nickname under a Domain, new
+// GoalStatus/Ticket under a Nickname) so the existing convention can be
+// copied and adapted rather than guessed at — critical for Redhelm, where
+// goal naming is really ticket/case naming. Ported from mcd-dashboard-live.html.
+function intakeRefList(label, values) {
+  if (!values || values.length === 0) return '<div class="intake-ref-list intake-empty">'+esc(label)+': none yet.</div>';
+  return '<div class="intake-ref-list"><div class="intake-ref-label">'+esc(label)+' ('+values.length+'):</div>'+
+    values.map(function(v){return '<div class="intake-ref-item">'+esc(v)+'</div>';}).join('')+
+    '</div>';
+}
+
+// intakeSetStatus: shared success/error feedback line for the three creation
+// forms — replaces the old staged-table feedback for New Nickname/GoalStatus,
+// since there's no staging state left to show for those, just "it worked" or
+// "it didn't."
+function intakeSetStatus(sectionId, msg, isError) {
+  var el = document.getElementById(sectionId);
+  if (!el) return;
+  el.textContent = msg;
+  el.style.color = isError ? '#b23' : '#2e7d32';
+}
+
 function renderIntakeStagedTable(type) {
   var rows = INTAKE_STAGING.filter(function(e){ return e.type===type; });
   if(rows.length===0) return '<div class="intake-empty">No entries staged yet.</div>';
@@ -3800,6 +4012,14 @@ function intakeRemove(idx) {
   renderIntakePage();
 }
 
+// Rewired 2026-12-12 (was: push into INTAKE_STAGING, saved to JSON on Save
+// file, applied to SharePoint in a manual Phase 2 that never existed as a
+// runnable script — see LITERAL-PORT...md). Now writes the real Firestore doc
+// immediately via fsCreateProject, same change mcd-dashboard-live.html's own
+// Intake forms went through on 2026-12-10. The new Project doc round-trips
+// through the live onSnapshot listener and becomes visible to every cascade
+// (getDomainOptions/getNicknameOptions/etc., which already merge TRACKER_VOCAB)
+// within the listener's normal latency — no page reload needed.
 function intakeStageNickname() {
   var domain  = (document.getElementById('ink-nk-domain')||{}).value||'';
   var nickname= ((document.getElementById('ink-nk-nickname')||{}).value||'').trim();
@@ -3810,12 +4030,20 @@ function intakeStageNickname() {
   var ticketId= ((document.getElementById('ink-nk-ticketid')||{}).value||'').trim();
   if(!domain){alert('Domain is required.');return;}
   if(!nickname){alert('Nickname is required.');return;}
-  INTAKE_STAGING.push({
-    type:'nickname', domain:domain.trim(), nickname:nickname,
-    goalStatus:goalStatus||null, source:source, assignedTo:assignedTo||null,
-    ticketId:ticketId||null, description:desc||null, stagedAt:new Date().toISOString()
+  intakeSetStatus('ink-nk-status', 'Creating…', false);
+  window.fsCreateProject({
+    domain: domain.trim(), nickname: nickname, goalStatus: goalStatus || null,
+    source: source, assignedTo: assignedTo || null, ticketId: ticketId || null,
+    description: desc || null
+  }).then(function(id){
+    intakeSetStatus('ink-nk-status', 'Created as ID ' + id + '.', false);
+    document.getElementById('ink-nk-nickname').value = '';
+    document.getElementById('ink-nk-goalstatus').value = '';
+    document.getElementById('ink-nk-ticketid').value = '';
+    document.getElementById('ink-nk-desc').value = '';
+  }).catch(function(err){
+    intakeSetStatus('ink-nk-status', 'Could not create: ' + err.message, true);
   });
-  renderIntakePage();
 }
 
 function intakeStageGoalStatus() {
@@ -3829,12 +4057,115 @@ function intakeStageGoalStatus() {
   if(!domain){alert('Domain is required.');return;}
   if(!nickname){alert('Nickname is required (GoalStatus must attach to a nickname).');return;}
   if(!goalStatus){alert('GoalStatus string is required.');return;}
-  INTAKE_STAGING.push({
-    type:'goalstatus', domain:domain.trim(), nickname:nickname.trim(),
-    goalStatus:goalStatus, source:source, assignedTo:assignedTo||null,
-    ticketId:ticketId||null, description:desc||null, stagedAt:new Date().toISOString()
+  intakeSetStatus('ink-gs-status', 'Creating…', false);
+  window.fsCreateGoal({
+    domain: domain.trim(), nickname: nickname.trim(), goalStatus: goalStatus,
+    source: source, assignedTo: assignedTo || null, ticketId: ticketId || null,
+    description: desc || null
+  }).then(function(id){
+    intakeSetStatus('ink-gs-status', 'Created as ID ' + id + '.', false);
+    document.getElementById('ink-gs-goalstatus').value = '';
+    document.getElementById('ink-gs-ticketid').value = '';
+    document.getElementById('ink-gs-desc').value = '';
+  }).catch(function(err){
+    intakeSetStatus('ink-gs-status', 'Could not create: ' + err.message, true);
   });
-  renderIntakePage();
+}
+
+// New Task form — gives Redhelm a real, immediate task-creation path, same as
+// mcd-dashboard-live.html's 2026-12-10 build. Domain -> Nickname (opt) -> Goal
+// (opt, cascading from live data) -> Title -> Plan date/Ticket ID ->
+// Description. Leaving Goal blank is allowed but visibly flagged in the
+// dropdown's own placeholder text, not silently defaulted.
+//
+// Prefix-based (2026-12-12, matching mcd-dashboard-live.html's own 2026-12-10
+// refactor): every id and handler below takes a `prefix` ('ink-tk' for the
+// Intake tab, 'qt-tk' for the Week/Day quick-add panel) instead of being
+// hardcoded, and the markup itself is built once by taskFormHTML() and reused
+// by both mount points — avoids the two copies drifting apart the way Notes
+// and Intake already have.
+function taskDomainChange(prefix) {
+  var domain = (document.getElementById(prefix+'-domain')||{}).value||'';
+  var nkEl = document.getElementById(prefix+'-nickname');
+  if(!nkEl) return;
+  var nks = domain ? getNicknameOptions(domain) : [];
+  nkEl.innerHTML = '<option value="">— nickname (opt) —</option>'+
+    nks.map(function(n){return '<option value="'+esc(n)+'">'+esc(n)+'</option>';}).join('');
+  nkEl.disabled = nks.length===0;
+  taskNicknameChange(prefix);
+}
+function taskNicknameChange(prefix) {
+  var domain = (document.getElementById(prefix+'-domain')||{}).value||'';
+  var nickname = (document.getElementById(prefix+'-nickname')||{}).value||'';
+  var gsEl = document.getElementById(prefix+'-goalstatus');
+  if(!gsEl) return;
+  var gs = (domain && nickname) ? getGoalStatusOptions(domain, nickname) : [];
+  gsEl.innerHTML = '<option value="">— no goal (flagged) —</option>'+
+    gs.map(function(g){return '<option value="'+esc(g)+'">'+esc(g)+'</option>';}).join('');
+  gsEl.disabled = gs.length===0;
+  taskTicketRefresh(prefix);
+}
+// Goal change handler — refreshes the ticket-ID reference list below it. This
+// is the cascade Chris specifically asked for: pick Domain, Nickname, Goal and
+// see every Ticket ID already used on a task matching all three, instead of
+// scouring for the right one.
+function taskGoalChange(prefix) {
+  taskTicketRefresh(prefix);
+}
+function taskTicketRefresh(prefix) {
+  var el = document.getElementById(prefix+'-tickets');
+  if(!el) return;
+  var domain = (document.getElementById(prefix+'-domain')||{}).value||'';
+  var nickname = (document.getElementById(prefix+'-nickname')||{}).value||'';
+  var goalStatus = (document.getElementById(prefix+'-goalstatus')||{}).value||'';
+  var ids = (domain && nickname) ? getTicketIdOptions(domain, nickname, goalStatus || null) : [];
+  el.innerHTML = intakeRefList('Existing ticket IDs'+(goalStatus?' for this goal':(nickname?' under '+nickname:'')), ids);
+}
+function createTask(prefix) {
+  var domain = (document.getElementById(prefix+'-domain')||{}).value||'';
+  var nickname = (document.getElementById(prefix+'-nickname')||{}).value||'';
+  var goalStatus = (document.getElementById(prefix+'-goalstatus')||{}).value||'';
+  var title = ((document.getElementById(prefix+'-title')||{}).value||'').trim();
+  var planDate = (document.getElementById(prefix+'-plandate')||{}).value||'';
+  var ticketId = ((document.getElementById(prefix+'-ticketid')||{}).value||'').trim();
+  var desc = ((document.getElementById(prefix+'-desc')||{}).value||'').trim();
+  if(!domain){alert('Domain is required.');return;}
+  if(!title){alert('Title is required.');return;}
+  intakeSetStatus(prefix+'-status', 'Creating…', false);
+  window.fsCreateTask({
+    domain: domain.trim(), nickname: nickname || null, goalStatus: goalStatus || null,
+    title: title, planDate: planDate || null, ticketId: ticketId || null,
+    description: desc || null
+  }).then(function(id){
+    intakeSetStatus(prefix+'-status', 'Created as ID ' + id + '.', false);
+    document.getElementById(prefix+'-title').value = '';
+    document.getElementById(prefix+'-plandate').value = '';
+    document.getElementById(prefix+'-ticketid').value = '';
+    document.getElementById(prefix+'-desc').value = '';
+    taskTicketRefresh(prefix); // the just-created ticket (if any) should now appear
+  }).catch(function(err){
+    intakeSetStatus(prefix+'-status', 'Could not create: ' + err.message, true);
+  });
+}
+// Builds the New Task form markup once; prefix picks which mount point
+// (Intake tab vs the Week/Day quick-add panel) this instance belongs to.
+function taskFormHTML(prefix) {
+  var h = '<div class="intake-form wide">';
+  h+='<div class="intake-field"><label>Domain *</label><select id="'+prefix+'-domain" class="intake-sel" onchange="taskDomainChange(\''+prefix+'\')"><option value="">— domain —</option>'+
+    getDomainOptions().map(function(d){return'<option value="'+esc(d)+'">'+esc(d)+'</option>';}).join('')+'</select></div>';
+  h+='<div class="intake-field"><label>Nickname (opt)</label><select id="'+prefix+'-nickname" class="intake-sel" disabled onchange="taskNicknameChange(\''+prefix+'\')"><option value="">— pick domain first —</option></select></div>';
+  h+='<div class="intake-field"><label>Goal (opt)</label><select id="'+prefix+'-goalstatus" class="intake-sel" disabled onchange="taskGoalChange(\''+prefix+'\')"><option value="">— no goal (flagged) —</option></select></div>';
+  h+='<div class="intake-field"><label>Title *</label><input id="'+prefix+'-title" type="text" placeholder="Task title"></div>';
+  h+='</div>';
+  h+='<div id="'+prefix+'-tickets">'+intakeRefList('Existing ticket IDs', [])+'</div>';
+  h+='<div class="intake-form" style="grid-template-columns:1fr 1fr 1fr auto;margin-top:0">';
+  h+='<div class="intake-field"><label>Plan date</label><input id="'+prefix+'-plandate" type="date"></div>';
+  h+='<div class="intake-field"><label>Ticket ID</label><input id="'+prefix+'-ticketid" type="text" placeholder="e.g. 0803184" style="font-family:monospace"></div>';
+  h+='<div class="intake-field"><label>Description</label><textarea id="'+prefix+'-desc" placeholder="Optional"></textarea></div>';
+  h+='<button class="intake-add-btn" onclick="createTask(\''+prefix+'\')">+ Create</button>';
+  h+='</div>';
+  h+='<div id="'+prefix+'-status" class="intake-status"></div>';
+  return h;
 }
 
 // Domain change handler for the GoalStatus form — refreshes nickname dropdown
@@ -3856,12 +4187,12 @@ function renderIntakePage() {
 
   var h='<div class="intake-wrap">';
   h+='<div class="intake-header"><h2>Intake</h2>';
-  h+='<span class="intake-sub">Stage new nicknames and GoalStatus values — available in Notes cascade immediately · saved to JSON on Save file</span>';
+  h+='<span class="intake-sub">Creates the real Firestore doc immediately — no staging, no Save-file export (rewired 2026-12-12)</span>';
   h+='</div>';
 
   // ── Section 1: New Nickname ──────────────────────────────────────────────
   h+='<div class="intake-section">';
-  h+='<div class="intake-section-title">New Nickname <span class="intake-count">('+nkCount+' staged)</span></div>';
+  h+='<div class="intake-section-title">New Nickname</div>';
   h+='<div class="intake-form wide">';
   h+='<div class="intake-field"><label>Domain *</label>'+intakeDomainSelect('ink-nk-domain','')+'</div>';
   h+='<div class="intake-field"><label>Nickname *</label><input id="ink-nk-nickname" type="text" placeholder="e.g. med_newproject_2026"></div>';
@@ -3870,16 +4201,16 @@ function renderIntakePage() {
   h+='</div>';
   h+='<div class="intake-form" style="grid-template-columns:1fr 1fr 1fr auto;margin-top:0">';
   h+='<div class="intake-field"><label>AssignedTo</label>'+intakeAssignedToSelect('ink-nk-assignedto',intakeDefaultQuarter())+'</div>';
-  h+='<div class="intake-field"><label>Ticket ID</label><input id="ink-nk-ticketid" type="text" placeholder="e.g. INC-1234" style="font-family:monospace"></div>';
+  h+='<div class="intake-field"><label>Ticket ID</label><input id="ink-nk-ticketid" type="text" placeholder="e.g. 0803184" style="font-family:monospace"></div>';
   h+='<div class="intake-field"><label>Description</label><textarea id="ink-nk-desc" placeholder="Optional notes about this nickname"></textarea></div>';
-  h+='<button class="intake-add-btn" onclick="intakeStageNickname()">+ Stage</button>';
+  h+='<button class="intake-add-btn" onclick="intakeStageNickname()">+ Create</button>';
   h+='</div>';
-  h+=renderIntakeStagedTable('nickname');
+  h+='<div id="ink-nk-status" class="intake-status"></div>';
   h+='</div>';
 
   // ── Section 2: New GoalStatus ────────────────────────────────────────────
   h+='<div class="intake-section">';
-  h+='<div class="intake-section-title">New GoalStatus <span class="intake-count">('+gsCount+' staged)</span></div>';
+  h+='<div class="intake-section-title">New GoalStatus</div>';
   h+='<div class="intake-form wide">';
   h+='<div class="intake-field"><label>Domain *</label><select id="ink-gs-domain" onchange="intakeGSDomainChange()"><option value="">— domain —</option>'+
     getDomainOptions().map(function(d){return'<option value="'+esc(d)+'">'+esc(d)+'</option>';}).join('')+'</select></div>';
@@ -3889,11 +4220,20 @@ function renderIntakePage() {
   h+='</div>';
   h+='<div class="intake-form" style="grid-template-columns:1fr 1fr 1fr auto;margin-top:0">';
   h+='<div class="intake-field"><label>AssignedTo</label>'+intakeAssignedToSelect('ink-gs-assignedto',intakeDefaultQuarter())+'</div>';
-  h+='<div class="intake-field"><label>Ticket ID</label><input id="ink-gs-ticketid" type="text" placeholder="e.g. INC-1234" style="font-family:monospace"></div>';
+  h+='<div class="intake-field"><label>Ticket ID</label><input id="ink-gs-ticketid" type="text" placeholder="e.g. 0803184" style="font-family:monospace"></div>';
   h+='<div class="intake-field"><label>Description</label><textarea id="ink-gs-desc" placeholder="Optional notes about this GoalStatus"></textarea></div>';
-  h+='<button class="intake-add-btn" onclick="intakeStageGoalStatus()">+ Stage</button>';
+  h+='<button class="intake-add-btn" onclick="intakeStageGoalStatus()">+ Create</button>';
   h+='</div>';
-  h+=renderIntakeStagedTable('goalstatus');
+  h+='<div id="ink-gs-status" class="intake-status"></div>';
+  h+='</div>';
+
+  // ── Section 3: New Task ───────────────────────────────────────────────────
+  // Replaces the old Notes-as-ad-hoc-task workaround for new rows going
+  // forward. Markup shared with the Week/Day quick-add panel via
+  // taskFormHTML() — see its own comment for why.
+  h+='<div class="intake-section">';
+  h+='<div class="intake-section-title">New Task</div>';
+  h+=taskFormHTML('ink-tk');
   h+='</div>';
 
   h+='</div>'; // .intake-wrap
@@ -3912,6 +4252,27 @@ function initNotesComponent() {
   var nc = document.getElementById('notesComponent');
   if (nc) nc.style.display = (typeof view !== 'undefined' && (view==='w'||view==='d')) ? '' : 'none';
   renderNotesSection();
+  // Quick-add Task panel (2026-12-12) — same starting-visibility rule as Notes.
+  var qtp = document.getElementById('quickTaskPanel');
+  var onWD = typeof view !== 'undefined' && (view==='w'||view==='d');
+  if (qtp) qtp.style.display = onWD ? '' : 'none';
+  if (onWD) renderQuickTaskPanel();
+}
+
+// Quick-add Task panel for Week/Day views (2026-12-12, Chris's request) —
+// lives inside quickTaskPanel, next to (not replacing) the existing Notes
+// component, since Week/Day is the page he'll actually be adding tasks from
+// most often. Same taskFormHTML() markup and handlers as the Intake tab's
+// New Task section, mounted under the 'qt-tk' prefix so the two never
+// collide (Intake tab and Week/Day are mutually exclusive views, but both
+// DOM trees can exist at once). Regenerated on every setView() the same way
+// renderIntakePage() regenerates on every visit to the Intake tab — simplest
+// way to keep its Domain/Nickname/Goal dropdowns current without a second
+// live-data wiring path.
+function renderQuickTaskPanel() {
+  var el = document.getElementById('quickTaskPanel');
+  if (!el) return;
+  el.innerHTML = '<div class="intake-section-title">Quick-add Task</div>' + taskFormHTML('qt-tk');
 }
 
 // Initialize when DOM is ready
@@ -4899,7 +5260,7 @@ import {
   getAuth, signInWithEmailAndPassword, onAuthStateChanged
 } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-auth.js";
 import {
-  getFirestore, collection, onSnapshot, doc, updateDoc, serverTimestamp
+  getFirestore, collection, onSnapshot, doc, updateDoc, setDoc, runTransaction, serverTimestamp
 } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-firestore.js";
 
 // ============================================================
@@ -4929,12 +5290,24 @@ import {
 // TICKET_DATA (the separate ConnectWise-style ticket export feeding the Ticket
 // Review tab) is a different data source entirely and is untouched by this.
 //
-// Known deferred gap: the field-edit dropdowns and new-row creation forms that
-// mcd-dashboard-live.html later grew (its Week 50 items 3/4 and its 2026-12-10
-// Project/Goal/Task creation flow) are NOT ported here. This app's own
-// Intake/Ticket-review tabs are a different, more complex mechanism and
-// weren't read closely enough this pass to safely extend — a real follow-up,
-// not silently dropped.
+// Updated 2026-12-12: the Task/Goal/Nickname creation process from
+// mcd-dashboard-live.html's 2026-12-10 build (fsAllocateNextId/fsCreateDoc/
+// fsCreateProject/fsCreateGoal/fsCreateTask) IS now ported below, and the
+// existing Intake tab's New Nickname / New GoalStatus forms are rewired to
+// call it directly instead of pushing into INTAKE_STAGING — same change
+// mcd-dashboard-live.html itself went through. A new New Task section was
+// added to the Intake tab the same way, including the live ticket-ID
+// cascade (getTicketIdOptions) Chris flagged as critical for Redhelm
+// specifically (many tickets, hard to find by scouring).
+//
+// Still deferred, not done this pass: a field-EDIT form for an *existing*
+// doc's arbitrary fields (GoalStatus/AssignedTo/Nickname/Domain/Title/plan
+// date) — openPanel() here, same as mcd-dashboard-live.html, still only
+// supports Mark missed / Cancel / Close, no in-place field editing. The
+// Week/Day quick-add panel (taskFormHTML's second mount point on
+// mcd-dashboard-live.html) also isn't ported — the New Task form lives only
+// on the Intake tab here. Both are real, named follow-ups, not silently
+// dropped.
 // ============================================================
 
 const FS_CONFIG = {
@@ -5191,6 +5564,155 @@ window.fsPatchForMove = function(t){
     'exec date': fsCalcExecDate(t),
     'Modified': serverTimestamp(),
   };
+};
+
+// ---- Dropdown vocabularies for the field-edit form (ported 2026-12-12 from
+// mcd-dashboard-live.html's Week 50 item 3, built there 2026-12-08) ----
+// Redhelm's own closed Domain list, confirmed live via Admin SDK before
+// writing this (Redhelm-Tasks-Collection-01, 390 docs): OPS 165, PROCESS 213,
+// MONTHLY 10, HR 1 — matches SHAREPOINT-FIELD-DESIGN-REFERENCE.md and the
+// FS_TRACKER_DEFS.redhelm.domains list already used by mcd-dashboard-live.html's
+// own genericized build. Deliberately NOT MCD's domain vocabulary.
+var FS_DOMAIN_OPTIONS = ['PROCESS','OPS','MONTHLY','HR'];
+// Curated, not the raw distinct-value list — 'goal' is left out deliberately:
+// picking it would silently reclassify the row under fsQualifies (a 'goal'
+// SubTaskName is excluded from the board entirely). Confirmed live (Admin
+// SDK): Redhelm's real SubTaskName values are project/goal/daily log/
+// subtask/task — no 'floor' and no 'project tentpole' here (unlike MCD), so
+// this list is intentionally shorter than MCD's own FS_SUBTASK_OPTIONS.
+var FS_SUBTASK_OPTIONS = ['subtask','project','daily log','task'];
+// Only the SOURCE values the row filter actually keeps visible — the other
+// real SOURCE values in Redhelm's data (GOAL1, complete - GOAL1, MONTHLY,
+// Q3 26 rox/ROX) are goal/vocabulary rows, excluded from D.tasks entirely by
+// fsQualifies. Picking one here would make the task disappear from the
+// board, not just relabel it.
+function fsSourceOptions(t){
+  return t.isFloor ? ['task','complete - task','cancelled - floor'] : ['task','complete - task','missed - task','cancelled - task'];
+}
+// GoalStatus options: every distinct GoalStatus seen under the same Nickname,
+// computed live from the last snapshot — not a fixed list.
+function fsGoalStatusOptions(nickname){
+  var seen = {}, opts = [];
+  (window.fsLastRows||[]).forEach(function(r){
+    if (fsNz(r.Nickname) !== fsNz(nickname)) return;
+    var gs = fsNz(r.GoalStatus);
+    if (!gs || seen[gs]) return;
+    seen[gs] = true; opts.push(gs);
+  });
+  return opts;
+}
+// One function for every SOURCE change, whether from this dropdown or the
+// Mark missed / Cancel task / complete-checkbox controls — keeps t.complete /
+// percent complete / the local staged maps consistent no matter which control
+// changed SOURCE. Wired into the edit-form Source dropdown's Save handling
+// only; the existing buttons keep their own fsPatchForComplete/Missed/Cancel.
+window.fsPatchForSource = function(t, newSource){
+  return {
+    'SOURCE': newSource,
+    'percent complete': newSource === 'complete - task' ? '100' : null,
+    'Modified': serverTimestamp(),
+  };
+};
+window.fsDomainOptions = FS_DOMAIN_OPTIONS;
+window.fsSubtaskOptions = FS_SUBTASK_OPTIONS;
+window.fsSourceOptions = fsSourceOptions;
+window.fsGoalStatusOptions = fsGoalStatusOptions;
+
+// ============================================================
+// Task/Goal/Nickname creation — ported 2026-12-12 from mcd-dashboard-live.html's
+// 2026-12-10 build (see LITERAL-PORT - MCD and Redhelm tasks.md and the
+// fleet-wiring DISCO page). Same ID-allocation + create-doc mechanism, same
+// three row types (Project/Goal/Task), same closed-Domain rule — nothing
+// redesigned, a straight port into this app's own Firebase project.
+//
+// ID allocation: doc ID must equal the numeric `ID` field (same rule as every
+// other doc in this collection — never a random push ID). A transaction on a
+// small counter doc (_meta/idCounter, this tracker's own Firebase project)
+// avoids the read-max-then-increment race a plain query would have. Confirmed
+// live via Admin SDK before writing this: Redhelm-Tasks-Collection-01 has 390
+// docs, max existing ID 1539, no _meta/idCounter doc yet — self-initializes
+// to 1540 on first use, no separate bootstrap write needed.
+// ============================================================
+var FS_ID_COUNTER_INIT = 1540;
+function fsAllocateNextId(){
+  var counterRef = doc(fsDb, '_meta', 'idCounter');
+  return runTransaction(fsDb, function(tx){
+    return tx.get(counterRef).then(function(snap){
+      var next = snap.exists() ? snap.data().nextId : FS_ID_COUNTER_INIT;
+      tx.set(counterRef, { nextId: next + 1 });
+      return next;
+    });
+  });
+}
+
+// Shared doc-creation helper — every row type sets ID, Created, Modified the
+// same way; callers only supply the fields that differ per row type. Null
+// defaults use Redhelm's own lookup-column names (LU_1Pmain/LU_1Plocal), not
+// MCD's (LU_MCDmain/LU_MCDsub/LU_MCDlocal).
+function fsCreateDoc(fields){
+  return fsAllocateNextId().then(function(id){
+    var docData = Object.assign({
+      ID: id,
+      'Ticket ID': null, URL: null, 'plan date': null, 'plan duration': null, 'exec date': null,
+      'exec duration': null, 'percent complete': null,
+      LU_1Pmain: null, LU_1Plocal: null,
+      Created: serverTimestamp(), Modified: serverTimestamp()
+    }, fields);
+    return setDoc(doc(fsDb, FS_COLLECTION, String(id)), docData).then(function(){
+      return id;
+    });
+  });
+}
+
+// Row type: Project — this is how a Nickname actually becomes real; there is
+// no separate Nickname collection. SOURCE/GoalStatus/AssignedTo come straight
+// from the existing New-Nickname form's own fields (kept as-is, not redesigned).
+window.fsCreateProject = function(f){
+  return fsCreateDoc({
+    SOURCE: f.source || '', GoalStatus: f.goalStatus || null,
+    AssignedTo: f.assignedTo || null, Nickname: f.nickname, Domain: f.domain,
+    Title: f.title || f.nickname, SubTaskName: 'project',
+    'Ticket ID': f.ticketId || null, Description: f.description || null
+  });
+};
+
+// Row type: Goal — the existing New-GoalStatus form already defaults SOURCE to
+// GOAL1 but lets GOAL2-4 be picked directly, same as MCD's form.
+window.fsCreateGoal = function(f){
+  return fsCreateDoc({
+    SOURCE: f.source || 'GOAL1', GoalStatus: f.goalStatus, Title: f.goalStatus,
+    AssignedTo: f.assignedTo || null, Nickname: f.nickname, Domain: f.domain,
+    SubTaskName: 'goal', 'Ticket ID': f.ticketId || null,
+    Description: f.description || null
+  });
+};
+
+// fsMondayAT: given a 'YYYY-MM-DD' plan-date string, returns the MM.DD
+// AssignedTo value for the Monday of that date's week, reusing this app's own
+// classic-script monday() (full ISO date) rather than reimplementing it.
+function fsMondayAT(dateStr){
+  var wk = window.monday(dateStr);
+  return wk.slice(5,7) + '.' + wk.slice(8,10);
+}
+
+// Row type: Task — new, replaces the old Notes-as-ad-hoc-task workaround for
+// *new* rows going forward. Notes/phantom-moves themselves are untouched in
+// this pass. AssignedTo is derived from Plan date when one is given (matches
+// mcd-dashboard-live.html's own 2026-12-10 fix — a placed task's AssignedTo
+// and plan date must agree, or it silently drops off Week/Day views); the
+// AssignedTo fallback field is only used for an intentionally unscheduled task.
+window.fsCreateTask = function(f){
+  var assignedTo = f.planDate ? fsMondayAT(f.planDate) : (f.assignedTo || null);
+  return fsCreateDoc({
+    SOURCE: 'task', GoalStatus: f.goalStatus || null,
+    AssignedTo: assignedTo, Nickname: f.nickname, Domain: f.domain,
+    Title: f.title, SubTaskName: 'task', Description: f.description || null,
+    'Ticket ID': f.ticketId || null,
+    // Simplification, not full ET-aware parsing like the drag-and-drop path:
+    // a quick date input only carries a calendar day, so this pins it to 9am
+    // local time on that day.
+    'plan date': f.planDate ? new Date(f.planDate + 'T09:00:00') : null
+  });
 };
 
 // ---- Sign-in overlay ----
