@@ -4113,13 +4113,47 @@ function taskGoalChange(prefix) {
   taskTicketRefresh(prefix);
 }
 function taskTicketRefresh(prefix) {
-  var el = document.getElementById(prefix+'-tickets');
-  if(!el) return;
   var domain = (document.getElementById(prefix+'-domain')||{}).value||'';
   var nickname = (document.getElementById(prefix+'-nickname')||{}).value||'';
   var goalStatus = (document.getElementById(prefix+'-goalstatus')||{}).value||'';
-  var ids = (domain && nickname) ? getTicketIdOptions(domain, nickname, goalStatus || null) : [];
-  el.innerHTML = intakeRefList('Existing ticket IDs'+(goalStatus?' for this goal':(nickname?' under '+nickname:'')), ids);
+  var el = document.getElementById(prefix+'-tickets');
+  if (el) {
+    var ids = (domain && nickname) ? getTicketIdOptions(domain, nickname, goalStatus || null) : [];
+    el.innerHTML = intakeRefList('Existing ticket IDs'+(goalStatus?' for this goal':(nickname?' under '+nickname:'')), ids);
+  }
+  taskTicketFieldRender(prefix, goalStatus);
+}
+// Auto-matches the Ticket ID field off the selected GoalStatus — same
+// mechanism Notes has used for this all along (getTicketOptions, cross-
+// referencing the real TICKET_DATA ticket export), ported here 2026-12-12
+// because Goal/Task creation never had it. A single match pre-selects
+// itself (the "autofill" Chris asked for); more than one leaves it blank
+// so he still picks the right one; zero matches falls back to plain
+// freetext, same as Notes' own fallback.
+function taskTicketFieldRender(prefix, goalStatus) {
+  var wrap = document.getElementById(prefix+'-ticketwrap');
+  if (!wrap) return;
+  var opts = getTicketOptions(goalStatus);
+  if (opts.length === 0) {
+    wrap.innerHTML = '<input id="'+prefix+'-ticket-manual" type="text" placeholder="e.g. 0803184" style="font-family:monospace">';
+    return;
+  }
+  var h = '<select id="'+prefix+'-ticket-select" class="intake-sel" onchange="taskTicketSelectChange(\''+prefix+'\')">';
+  h += (opts.length>1 ? '<option value="">-- Select ticket --</option>' : '');
+  opts.forEach(function(o){
+    h += '<option value="'+esc(o.value)+'"'+(opts.length===1?' selected':'')+'>'+esc(o.label)+'</option>';
+  });
+  h += '<option value="__manual__">None / Enter manually</option>';
+  h += '</select>';
+  h += '<input id="'+prefix+'-ticket-manual" type="text" placeholder="e.g. 0803184" style="font-family:monospace;margin-top:6px" hidden>';
+  wrap.innerHTML = h;
+}
+function taskTicketSelectChange(prefix) {
+  var sel = document.getElementById(prefix+'-ticket-select');
+  var manual = document.getElementById(prefix+'-ticket-manual');
+  if (!sel || !manual) return;
+  if (sel.value === '__manual__') { manual.hidden = false; manual.value = ''; manual.focus(); }
+  else { manual.hidden = true; }
 }
 function createTask(prefix) {
   var domain = (document.getElementById(prefix+'-domain')||{}).value||'';
@@ -4127,7 +4161,11 @@ function createTask(prefix) {
   var goalStatus = (document.getElementById(prefix+'-goalstatus')||{}).value||'';
   var title = ((document.getElementById(prefix+'-title')||{}).value||'').trim();
   var planDate = (document.getElementById(prefix+'-plandate')||{}).value||'';
-  var ticketId = ((document.getElementById(prefix+'-ticketid')||{}).value||'').trim();
+  var ticketSel = document.getElementById(prefix+'-ticket-select');
+  var ticketManual = document.getElementById(prefix+'-ticket-manual');
+  var ticketId = (ticketSel && ticketSel.value && ticketSel.value !== '__manual__')
+    ? ticketSel.value
+    : ((ticketManual && ticketManual.value) || '').trim();
   var desc = ((document.getElementById(prefix+'-desc')||{}).value||'').trim();
   if(!domain){alert('Domain is required.');return;}
   if(!title){alert('Title is required.');return;}
@@ -4140,7 +4178,6 @@ function createTask(prefix) {
     intakeSetStatus(prefix+'-status', 'Created as ID ' + id + '.', false);
     document.getElementById(prefix+'-title').value = '';
     document.getElementById(prefix+'-plandate').value = '';
-    document.getElementById(prefix+'-ticketid').value = '';
     document.getElementById(prefix+'-desc').value = '';
     taskTicketRefresh(prefix); // the just-created ticket (if any) should now appear
   }).catch(function(err){
@@ -4160,7 +4197,7 @@ function taskFormHTML(prefix) {
   h+='<div id="'+prefix+'-tickets">'+intakeRefList('Existing ticket IDs', [])+'</div>';
   h+='<div class="intake-form" style="grid-template-columns:1fr 1fr 1fr auto;margin-top:0">';
   h+='<div class="intake-field"><label>Plan date</label><input id="'+prefix+'-plandate" type="date"></div>';
-  h+='<div class="intake-field"><label>Ticket ID</label><input id="'+prefix+'-ticketid" type="text" placeholder="e.g. 0803184" style="font-family:monospace"></div>';
+  h+='<div class="intake-field"><label>Ticket ID</label><div id="'+prefix+'-ticketwrap"><input id="'+prefix+'-ticket-manual" type="text" placeholder="e.g. 0803184" style="font-family:monospace"></div></div>';
   h+='<div class="intake-field"><label>Description</label><textarea id="'+prefix+'-desc" placeholder="Optional"></textarea></div>';
   h+='<button class="intake-add-btn" onclick="createTask(\''+prefix+'\')">+ Create</button>';
   h+='</div>';
