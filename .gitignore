@@ -1,0 +1,7 @@
+# Local-only — not tracked for this repo (its main branch publishes straight
+# to the public GitHub Pages site, and these aren't meant to be public):
+.firebase/
+.firebaserc
+firebase.json
+AGENTS.md
+README.md
