@@ -976,9 +976,13 @@ h1{font-family:Space Grotesk,sans-serif;font-size:25px;font-weight:700;letter-sp
   border-radius:8px; padding:10px 20px; font-size:13px; font-weight:600; cursor:pointer;
 }
 </style>
-<!-- Firebase SDK (compat — works in plain <script> tags, no bundler required) -->
+<!-- RTDB decommissioned 2026-12-13 (Chris's call) — Firestore (see the 'redhelm-live'
+     module below) now carries everything RTDB did. Left loadable-but-unused rather
+     than deleted: un-comment these two tags + the FB.init() call near "END FIREBASE
+     SYNC MODULE" to bring RTDB sync back in one step if ever needed.
 <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-database-compat.js"></script>
+-->
 </head><body>
 
 <div class="mast">
@@ -1014,7 +1018,15 @@ h1{font-family:Space Grotesk,sans-serif;font-size:25px;font-weight:700;letter-sp
      itself is untouched — this is a second, independent way to add a task,
      not a replacement. -->
 <section id="quickTaskPanel" class="quick-task-panel"></section>
-<!-- NOTES COMPONENT -->
+<!-- NOTES COMPONENT — decommissioned 2026-12-13 (Chris's call), superseded by the
+     Quick-Add Task Panel above (fsCreateTask, writes straight to Firestore). This
+     was Notes' only entry point (the three +Add Note buttons) and RTDB's only
+     real payload besides the task-changes array, which Firestore's own listener
+     already covers — so this one block also made phantomMoves/INTAKE_STAGING
+     unreachable without touching them. Every function below (onAddNote,
+     renderNotesSection, synthesizePhantomTasks, the FB save/restore of notes/
+     phantomMoves/intake, etc.) is left exactly as it was, just with nothing left
+     to call it. Un-comment this block to bring Notes back exactly as it was.
 <section id="notesComponent" class="notes-component">
   <div class="notes-section notes-morning" id="notesMorning">
     <div class="notes-section-header">
@@ -1041,6 +1053,7 @@ h1{font-family:Space Grotesk,sans-serif;font-size:25px;font-weight:700;letter-sp
     <div class="notes-rows" id="nightRows"></div>
   </div>
 </section>
+-->
 <!-- END NOTES COMPONENT -->
 
 <div class="scrim" id="scrim"></div>
@@ -4693,18 +4706,23 @@ var FB = (function(){
     }
   }
 
-  // Auto-init once DOM and scripts are ready
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', init);
-  } else {
-    // Small delay to ensure Firebase SDK scripts have executed
-    setTimeout(init, 100);
-  }
+  // RTDB decommissioned 2026-12-13 (Chris's call): auto-init disabled, so init()
+  // never runs, _sessionRef stays null, _initialized stays false — which makes
+  // every FB.scheduleWrite() call site across the file (already self-guarded
+  // with `if(typeof FB!=="undefined")`) a silent no-op with zero edits needed
+  // at those sites. Nothing above this line was touched — un-comment the three
+  // lines below (and the two RTDB <script> tags near the top of <head>) to
+  // restore RTDB sync exactly as it was.
+  // if (document.readyState === 'loading') {
+  //   document.addEventListener('DOMContentLoaded', init);
+  // } else {
+  //   setTimeout(init, 100);
+  // }
 
   return { scheduleWrite: scheduleWrite };
 
 })();
-// ── END FIREBASE SYNC MODULE ──────────────────────────────────────────────────
+// ── END FIREBASE SYNC MODULE (RTDB decommissioned 2026-12-13 — see note above) ──
 
 // ============================================================================
 // v23: STUCK-PWA UPDATE CHECK — ported from ignite-trip-app (commit 3671a2c)
