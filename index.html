@@ -1325,18 +1325,23 @@ var MONS={
 
 // BANDS: time-of-day groupings used in the week and day views.
 //   [id, label, CSS color var, slot-start hour]
+// 2026-12-16: boundaries set at Chris's explicit request for the new 6am-midnight
+// grid -- Morning 6am-12pm, Noon 12pm-2pm (just the Lunch slot), Night 2pm-12am.
 var BANDS=[
-  ['morning','Morning','var(--am)',7],
+  ['morning','Morning','var(--am)',6],
   ['noon','Noon','var(--pm)',12],
-  ['night','Night','var(--eve)',17]
+  ['night','Night','var(--eve)',14]
 ];
 
 // HOURS: the two-hour slot starts shown in the day view.
 // Each slot covers [hr, hr+2). Tasks are placed into the largest slot start <= t.hour.
-// Example: a task at 10:00 AM (hour=10) falls into slot 9 (covers 9am-11am).
-// Note: these are ODD-starting to align with common work hour groupings.
+// Example: a task at 9:00 AM (hour=9) falls into slot 8 (covers 8am-10am).
+// 2026-12-16: switched from odd-starting (7,9,11...) to even-starting, 6am-midnight,
+// at Chris's request. GRID's per-weekday real-world labels (Day Job/Lunch/Church/etc.)
+// and the Morning/Noon/Night BANDS boundaries are a separate follow-up, not yet redone
+// for this new grid -- slot coloring may be blank/misaligned until that lands.
 // The build script uses: largest HOURS[i] <= plan_date_hour to assign t.hour.
-var HOURS=[7,9,11,13,15,17,19,21];
+var HOURS=[6,8,10,12,14,16,18,20,22];
 
 // ── Utility functions ─────────────────────────────────────────────────────────
 function esc(s){return String(s).replace(/[&<>"]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];});}
@@ -1345,7 +1350,13 @@ function mk(s){var p=s.split('-');return new Date(Date.UTC(+p[0],+p[1]-1,+p[2]))
 function addD(s,n){var d=mk(s);d.setUTCDate(d.getUTCDate()+n);return iso(d);}
 function monday(s){var d=mk(s),w=(d.getUTCDay()+6)%7;d.setUTCDate(d.getUTCDate()-w);return iso(d);}
 function fmt(s){var d=mk(s);return MN[d.getUTCMonth()+1]+' '+d.getUTCDate();}
-function hrLabel(h){var s=h%12||12;return s+(h<12?'am':'pm');}
+function hrLabel(h){
+  // 2026-12-16: normalize h first -- the day-view grid now runs through hr+2=24
+  // (10pm slot's end label), and 24%12||12 without normalizing gave '12pm'
+  // instead of '12am' for midnight. Newly exposed by the 6am-midnight grid;
+  // the old grid topped out at 23 and never hit this case.
+  h=h%24;var s=h%12||12;return s+(h<12?'am':'pm');
+}
 function pad(n){return n<10?'0'+n:''+n;}
 function weeksOf(m){
   var out=[],yr=2026,c=monday(yr+'-'+String(m).padStart(2,'0')+'-01');
@@ -1472,7 +1483,7 @@ function liveVal(t,k){
 
 // bandOf: maps a slot hour to a BANDS id (morning/noon/night).
 //   Used to place tasks into the correct band row in drawW.
-function bandOf(h){if(h==null)return null;return h<12?'morning':(h<17?'noon':'night');}
+function bandOf(h){if(h==null)return null;return h<12?'morning':(h<14?'noon':'night');}
 
 // ── Render functions ──────────────────────────────────────────────────────────
 
@@ -1577,7 +1588,7 @@ function drawM(){
 //   Monday as the week being rendered will incorrectly appear in day columns.
 function drawW(){
   var h='<div class="hd">Week of '+fmt(curWeek)+' — '+fmt(addD(curWeek,6))+'</div>'+
-        '<div class="sub">morning · noon · night · drop into a band, or into untimed below</div><div class="wk">';
+        '<div class="sub">morning (6am-12pm) · noon (12pm-2pm) · night (2pm-12am) · drop into a band, or into untimed below</div><div class="wk">';
   h+='<div></div>';
   for(var i=0;i<7;i++){var d=addD(curWeek,i);
     h+='<div class="daycol" data-go="d" data-val="'+d+'">'+DN[i]+'<b>'+mk(d).getUTCDate()+'</b></div>';}
@@ -1598,14 +1609,14 @@ function drawW(){
   document.getElementById('pw').innerHTML=h+'</div>';
 }
 
-// drawD: renders the day view — 2-hour slots from 7am + untimed row.
+// drawD: renders the day view — 2-hour slots from 6am + untimed row.
 // CRITICAL: ALL task filters here include &&t._placed.
 //   Same reason as drawW — prevents week-zero tasks from appearing in day slots.
 function drawD(){
   // ts: all placed tasks on this day (for the subtitle count)
   var ts=TASKS.filter(function(t){return t.date===curDay&&t._placed;});
   var h='<div class="hd">'+DN[(mk(curDay).getUTCDay()+6)%7]+', '+fmt(curDay)+'</div>'+
-        '<div class="sub">'+ts.length+' task'+(ts.length===1?'':'s')+' · two-hour slots from 7am</div>';
+        '<div class="sub">'+ts.length+' task'+(ts.length===1?'':'s')+' · two-hour slots from 6am</div>';
   HOURS.forEach(function(hr){
     var b=BANDS.filter(function(x){return bandOf(hr)===x[0];})[0];
     // _placed guard: only show placed tasks in the hour slot.
@@ -5390,23 +5401,31 @@ function handleTicketImportFile(input) {
 (function(){
   // 1. Slot definitions ─────────────────────────────────────────────────────────
   var SLOT_NAME={early:'Early',lunch:'Lunch',family:'Family',gym:'Gym',brand:'Brand planning',eve:'Evening',
-    prod:'Production',yard:'Yard / home',light:'Weekend light',work:'Day job',off:'Off limits',church:'Church',event:'Event'};
+    prod:'Production',yard:'Yard / home',light:'Weekend light',work:'Day job',trans:'Transition zone',off:'Off limits',church:'Church',event:'Event'};
   var HEX={early:'#cdeedb',lunch:'#eee8cd',family:'#eecdd6',gym:'#eedbcd',brand:'#cdd6ee',eve:'#cdeeed',
-    prod:'#dfcdee',yard:'#deeecd',light:'#eecdec',work:'#e0e4ea',off:'#f3d8d3',church:'#f3d8d3'};
+    prod:'#dfcdee',yard:'#deeecd',light:'#eecdec',work:'#e0e4ea',trans:'#ead9c9',off:'#f3d8d3',church:'#f3d8d3'};
   var TINT_ALPHA='99';           // 60% — cell tint strength
   // 2. WHERE slots sit: day (0=Mon) → dashboard hour row → slot kinds. Rows are the
   //    template's HOURS values, because that is where a card at that clock time lands
-  //    (12:00 lunch snaps to the 11 row, 8:30 PM to the 19 row, 2 PM gym to the 13 row).
+  //    (12:00 lunch snaps to the 12 row, 8:30 PM to the 20 row, 2 PM gym to the 14 row).
+  // 2026-12-16: rebuilt for the 6am-midnight even grid, at Chris's request. Every slot
+  // is a plain "new slot N = old slot N-1" shift of the prior (odd, 7am-11pm) schedule,
+  // except: Day Job now runs clean 8am-6pm with Lunch carved out at 12-2pm (was broken
+  // up by Lunch at 11-1 before); and the 8-10am / 4-6pm edges of that block are labeled
+  // 'trans' (Transition zone), not 'work', since Chris called those mixed/transitional,
+  // not pure day-job time. BANDS (Morning/Noon/Night) and BAND_ROWS below are now also
+  // updated for this grid (Morning 6am-12pm, Noon 12pm-2pm, Night 2pm-12am).
   var GRID={
-    0:{7:['early'],11:['lunch'],17:['family'],19:['eve']},
-    1:{7:['brand'],11:['lunch'],17:['gym'],19:['brand']},
-    2:{7:['early'],11:['lunch'],17:['church'],19:['church','eve']},
-    3:{7:['brand'],11:['lunch'],17:['gym'],19:['brand']},
-    4:{7:['early'],11:['lunch'],17:['light'],19:['prod'],21:['prod']},
-    5:{9:['yard'],11:['brand'],19:['prod'],21:['prod']},
-    6:{13:['gym','light']}
+    0:{6:['early'],8:['trans'],12:['lunch'],16:['trans'],18:['family'],20:['eve']},
+    1:{6:['brand'],8:['trans'],12:['lunch'],16:['trans'],18:['gym'],20:['brand']},
+    2:{6:['early'],8:['trans'],12:['lunch'],16:['trans'],18:['church'],20:['church','eve']},
+    3:{6:['brand'],8:['trans'],12:['lunch'],16:['trans'],18:['gym'],20:['brand']},
+    4:{6:['early'],8:['trans'],12:['lunch'],16:['trans'],18:['light'],20:['prod'],22:['prod']},
+    5:{10:['yard'],12:['brand'],20:['prod'],22:['prod']},
+    6:{14:['gym','light']}
   };
-  var WORKROWS=[9,13,15];        // weekday day-job rows
+  var WORKROWS=[10,14];        // weekday day-job rows (pure mid-day Day Job only; the
+                                // 8am/4pm edges are 'trans', set explicitly in GRID above)
   // 3. WHAT belongs to which slot: first match wins. Edit here when slots change.
   var RULES=[
     ['early', /FIN Check-In|Budget Draft|Month Close|monthly_taskreview/i],
@@ -5433,7 +5452,8 @@ function handleTicketImportFile(input) {
     var g=(GRID[di]||{})[hr]; if(g) return g;
     return (di<5&&WORKROWS.indexOf(hr)>=0)?['work']:[];
   }
-  var BAND_ROWS={7:[7,9,11],12:[13,15],17:[17,19,21]};   // week-view band start → rows it holds
+  // 2026-12-16: Morning 6am-12pm, Noon 12pm-2pm (Lunch only), Night 2pm-12am.
+  var BAND_ROWS={6:[6,8,10],12:[12],14:[14,16,18,20,22]};   // week-view band start → rows it holds
   function bandKinds(di,bandStart){
     var out=[];
     (BAND_ROWS[bandStart]||[]).forEach(function(r){rowKinds(di,r).forEach(function(k){if(k!=='work'&&out.indexOf(k)<0)out.push(k);});});
@@ -5511,7 +5531,7 @@ function handleTicketImportFile(input) {
   }
   function legend(){
     var d=document.createElement('div'); d.className='slot-legend';
-    var kinds=['early','brand','gym','lunch','family','eve','prod','yard','light'];
+    var kinds=['early','brand','gym','lunch','family','eve','prod','yard','light','trans'];
     d.innerHTML=
       '<div class="lg-row"><span class="lg-cap">Slots</span>'+kinds.map(function(k){
         return '<button type="button" class="lg-chip" data-k="'+k+'" aria-pressed="'+(FOCUS===k)+'">'+SLOT_NAME[k]+'</button>';}).join('')+
@@ -5621,7 +5641,8 @@ const fsAuth = getAuth(fsApp);
 const fsDb = getFirestore(fsApp);
 
 // ---- ported from mcd-dashboard-live.html's Firestore module (same row-filter rules as _build_dashboard.js) ----
-const FS_HOURS = [7, 9, 11, 13, 15, 17, 19, 21];
+// 2026-12-16: even-starting grid, 6am-midnight (was odd-starting 7am-11pm) -- see HOURS comment above.
+const FS_HOURS = [6, 8, 10, 12, 14, 16, 18, 20, 22];
 const FS_TASK_SOURCES = new Set(['task', 'complete - task', 'complete', 'cancelled - task', 'missed - task']);
 const FS_CANCELLED_RETENTION_DAYS = 14;
 const FS_FLOOR_ALLOWED_SOURCES = new Set(['task', 'complete - task', 'complete']);
@@ -5701,7 +5722,7 @@ function fsBuildTask(r){
   if (planDt){
     var p = fsEtParts(planDt);
     dateStr = fsEtDateStr(planDt);
-    hour = p.h >= 7 ? fsSnapHour(p.h) : null;
+    hour = p.h >= 6 ? fsSnapHour(p.h) : null;
   }
   var src = fsNz(r.SOURCE);
   var complete = src.indexOf('complete') === 0;
